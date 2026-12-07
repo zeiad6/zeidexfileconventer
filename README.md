@@ -44,6 +44,7 @@
 | 🖼️ | **الصور**: JPEG، PNG، WebP، AVIF، HEIC، TIFF، GIF، BMP، SVG، ICO، PDF، مع قصّ بنِسب جاهزة وإزالة EXIF |
 | 🎬 | **الفيديو**: MP4، MKV، WebM، MOV، AVI، GIF، MP3، M4A، WAV؛ ضغط، قصّ، تسريع، تدوير، دمج |
 | 📄 | **المستندات**: DOCX/ODT → PDF، PDF → DOCX، PDF → صور، دمج وتقسيم وترتيب صفحات PDF، وMarkdown/HTML/EPUB/DOCX عبر Pandoc. مسارات PDF ↔ Office تحتاج LibreOffice مكتملاً (Writer/Impress)؛ و**PDF → XLSX غير مدعوم** لأن LibreOffice لا يملك مرشّح استيراد PDF إلى Calc، فيُرفض الطلب برسالة واضحة بدل إنتاج ملف مضلّل |
+| 🔎 | **التعرّف على النص (OCR)**: صفحة بصفحة من PDF ممسوح أو صورة إلى PDF قابل للبحث أو نص أو Markdown أو JSON، بالعربية والإنجليزية؛ الصفحة التي تحمل طبقة نص تُنسخ كما هي، و`--pages 3-4` يقرأ نطاقاً فقط |
 | ✍️ | **الترجمة النصية**: SRT ↔ VTT ↔ ASS، تفريغ صوتي محلي عبر whisper.cpp |
 | 🔐 | **الخصوصية**: لا رفع، لا تتبّع، إزالة بيانات GPS والبيانات الوصفية اختيارياً |
 | 🧹 | **الحذف الآمن**: Shredder بمرور واحد أو عدة مرورات للملفات الحساسة |
@@ -302,6 +303,7 @@ It is a clean-room rebuild of the idea behind Tangerine File Converter — a mac
 - **Images** — JPEG, PNG, WebP, AVIF, HEIC, TIFF, GIF, BMP, SVG, ICO and PDF, with aspect crops, resolution presets and lossless EXIF removal.
 - **Video and audio** — MP4, MKV, WebM, MOV, AVI, GIF, MP3, M4A, WAV; compress, trim, speed, rotate, join.
 - **Documents** — DOCX/ODT → PDF and PDF → DOCX, PDF → images, merge/split/reorder/rotate PDFs, plus Markdown, HTML, EPUB and DOCX through Pandoc. PDF ↔ Office routes need a full LibreOffice with the matching component (Writer/Impress); **PDF → XLSX is not offered** — LibreOffice registers no Calc PDF-import filter, so the request is refused with a clear message instead of writing a mislabeled file.
+- **OCR** — a scanned PDF (or a single image) becomes a searchable PDF, text, Markdown or JSON in Arabic and English, page by page: a page that already carries a text layer is copied instead of recognised again, a page that fails stays blank instead of failing the document, and `--pages 3-4` reads a window.
 - **Subtitles** — SRT ↔ VTT ↔ ASS, plus local transcription with whisper.cpp.
 - **Privacy** — no uploads, no telemetry, optional GPS and metadata stripping.
 - **Shredder** — single or multi-pass secure delete.

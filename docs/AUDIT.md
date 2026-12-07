@@ -338,7 +338,9 @@ come out reversed, and reusing it silently produced mirrored Arabic in the outpu
    number, source (`text` or `ocr`), rotation and confidence.
 5. Four pages run at a time, in sequential chunks, with progress reported after each chunk. A
    page that fails is recorded in `Report::failed` and keeps its slot as an empty page, so page
-   numbers never shift and a partial document is still readable.
+   numbers never shift and a partial text, Markdown or JSON document is still readable. A
+   searchable PDF is the exception: it fails with a message naming the missing page instead of
+   writing a PDF that has silently lost one.
 
 ### Arabic: the layer is refused on purpose
 
