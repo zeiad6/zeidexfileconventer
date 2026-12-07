@@ -362,6 +362,9 @@ Pages 1–2 digital, pages 3–4 a scan with Arabic and English, page 4 rotated 
 - `--to pdf`: a 4-page PDF whose page 4 text layer can be read back with `txtwrite`.
 - `--pages 9-10` on that 4-page file: `unsupported: page range 9-10 is outside 1-4`, not a
   silent conversion of the wrong page.
+- A single image goes through the same reader: on the upright Arabic page `to=txt` returns the
+  text in logical order, and `--rotate auto` reports 180 and 270 for the two rotated fixtures
+  and returns the same upright text with mean confidence 92.9.
 
 Arabic output keeps its logical order (`بسم الله الرحمن الرحيم`, `وزارة التربية والتعليم`), and
 `normalize()` never touches Arabic letters, harakat, tatweel or Arabic-Indic digits — it only
