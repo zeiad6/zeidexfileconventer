@@ -311,3 +311,108 @@ The 0.3.2 packages were downloaded from the release and opened, not assumed:
   `.app`'s Resources), so a package that loses an engine, a notice or a screenshot fails before
   it can be uploaded.
 
+## 9. Page-by-page OCR (2026-12)
+
+### Why the old path could not work
+
+`Op::Ocr` rendered the whole document into one `tiffgray` at 300 dpi and handed that to
+Tesseract in a single pass. Three consequences: a page that already carried a text layer was
+recognised again (slower, and worse than the layer it replaced), one unreadable page failed the
+whole document, and there was no way to ask for "pages 3-4". Arabic had a fourth problem: a
+layer read back through Ghostscript `txtwrite` is in **visual** order, so the words of a line
+come out reversed, and reusing it silently produced mirrored Arabic in the output.
+
+### What it does now (`crates/core/src/ocr.rs`)
+
+1. One `txtwrite` pass gives the real page count and each page's existing text. The count is
+   what the PDF says, not what a TIFF naming pattern suggests.
+2. A page whose layer passes `has_text_layer` (20+ alphanumerics, 4+ words) and whose RTL share
+   is under 5% is copied as a page (`pdfwrite`, `-dFirstPage=N -dLastPage=N`) and its text is
+   normalised. No raster, no recognition.
+3. Every other page is rendered `pnggray` at 72–600 dpi (default 300), oriented by Tesseract OSD
+   when `rotate=auto`, turned with FFmpeg (`transpose=1` for 90°, `hflip,vflip` for 180°,
+   `transpose=2` for 270°), and recognised in one `tsv txt pdf` pass. The TSV is only read for
+   the mean word confidence; the text comes from the `.txt`.
+4. `pdfwrite` merges the page PDFs in order. Output is a searchable PDF, plain text with one
+   form feed **between** pages, Markdown with a heading per page, or JSON with each page's
+   number, source (`text` or `ocr`), rotation and confidence.
+5. Four pages run at a time, in sequential chunks, with progress reported after each chunk. A
+   page that fails is recorded in `Report::failed` and keeps its slot as an empty page, so page
+   numbers never shift and a partial document is still readable.
+
+### Arabic: the layer is refused on purpose
+
+Measured on a real Arabic PDF: `txtwrite` returns each line with the words in visual order,
+while Tesseract on the raster returns them in logical order. `auto` therefore recognises a page
+whose text is more than 5% right-to-left instead of reusing its layer; `--text-layer always`
+reuses it anyway, and `never` recognises every page. This is a deliberate quality decision, not
+a missing feature, and it is stated at the top of the module.
+
+### Verified end to end, on a real 4-page mixed document
+
+Pages 1–2 digital, pages 3–4 a scan with Arabic and English, page 4 rotated 90°:
+
+- `--to txt`: 4 pages, 3 form feeds, pages 1–2 taken from the layer, pages 3–4 recognised,
+  page 4 reported as rotation 90, mean confidence 92.0 and 91.8.
+- `--pages 3-4`: only those pages, numbered 3 and 4; the JSON lists source `ocr` for both.
+- `--to pdf`: a 4-page PDF whose page 4 text layer can be read back with `txtwrite`.
+- `--pages 9-10` on that 4-page file: `unsupported: page range 9-10 is outside 1-4`, not a
+  silent conversion of the wrong page.
+
+Arabic output keeps its logical order (`بسم الله الرحمن الرحيم`, `وزارة التربية والتعليم`), and
+`normalize()` never touches Arabic letters, harakat, tatweel or Arabic-Indic digits — it only
+collapses whitespace and drops control characters and the BOM.
+
+### Tests
+
+`crates/core/src/ocr.rs` carries 8 unit tests (orientation snapping, layer trust, OSD parsing,
+range parsing, assembly in all three text formats, normalisation, confidence). The workspace
+suite is 108 lib tests plus 4 + 1 + 3 + 2 integration tests. `crates/core/tests/ocr_pages.rs`
+builds a three-page digital PDF with Ghostscript and asserts that each page keeps its own layer
+(`recognised == 0`), that the pages stay in order with one form feed between them, that a window
+reads only the pages it names, and that a window starting past the last page fails. It skips
+with a message when Ghostscript is absent, like the packaged-engine checks.
+
+### Limits, stated plainly
+
+- A searchable **Arabic** PDF is searchable, but its embedded text layer is written by Tesseract
+  in visual order, so copy-paste from the result reads reversed. The text file and the Markdown
+  are in logical order; the PDF layer is Tesseract's, not ours.
+- Accuracy on the fixture was good, not perfect: the date line came back as `2026][121[06` and
+  an em dash as `[]`. Every page reports its mean confidence so a caller can tell.
+- `Op::parse` still defaults `lang` to `eng` while the tool definition advertises `ara+eng`;
+  a caller that omits `lang` gets English only. Left as found, because changing it changes the
+  CLI contract.
+
+## 10. Both repositories, checked rather than assumed (2026-12)
+
+| Claim | Evidence |
+|-------|----------|
+| Desktop tree is `origin/main` plus this branch | `git status -sb`: `engines-self-contained` ahead of `origin/engines-self-contained`, base `6605f02` |
+| Android tree is clean at `741af11` | `git -C android status --short` lists only deleted `release/*` binaries, no source change |
+| v0.3.5 desktop release carries every package the manifest names | `gh release view v0.3.5`: AppImage aarch64/amd64, DMG arm64/x64, `x64-setup.exe`, four sums files, the manifests tarball |
+| The Android manifest's SHA-256 is the published APK | `SHA256SUMS.txt` from the v1.3.0 release: `25620bd7…cbfbc` for `zeidex-convert-v1.3.0.apk`, identical to `android/updates/manifest.json` |
+| Both update paths resolve | `zeidexsoft.com/updates/manifest.json` with a fallback to `packaging/updates/manifest.json`, which exists and lists all six desktop packages |
+| Android tree has no committed local state | `git ls-files` finds no `local.properties`, `*.jks` or `*.keystore`; `gradle-wrapper.properties` points at `services.gradle.org/distributions/gradle-8.10.2-bin.zip` |
+
+An earlier note in this file claimed the Android tree had a committed `local.properties` and a
+wrapper pointing at a local Gradle install. Neither is true at `741af11`: both were checked with
+`git ls-files` and by reading `gradle-wrapper.properties`, and the claim is withdrawn.
+
+### Open
+
+- **Android has no OCR.** `grep -rn "tesseract|mlkit|ocr" android/app/src/main` returns nothing:
+  the phone app cannot recognise a scanned page at all, while the desktop app now can. Adding it
+  means bundling Tesseract data for `ara` (about 10 MB) or accepting a Play Services dependency;
+  both are product decisions, not a patch.
+- **`android/release/` tracks 22 MB of binaries** (four APKs, two launch videos) and the worktree
+  has uncommitted deletions for `zeidex-convert-latest.apk`, `zeidex-convert-v1.2.0.apk` and both
+  videos. Removing them shrinks the repository but changes what is published from it; the
+  deletions were left uncommitted for the owner to decide.
+- **`signature` in the update manifests is not a signature.** It repeats the certificate's
+  SHA-256, which says nothing about the file it is attached to. `update.rs` documents that no
+  verifier ships and only the file's own SHA-256 is checked, so the field must not be presented
+  as a verified signature until a real one is produced and checked.
+- **Windows packages are cross-built from Linux here.** That proves they compile and pack; only
+  `packaging/windows/smoke-install.ps1` on a real Windows runner proves they install, launch and
+  uninstall, and it needs the uploaded artifact to do so.
