@@ -183,6 +183,18 @@ pub fn text_layer_is_trustworthy(text: &str) -> bool {
     has_text_layer(text) && rtl_share(text) < RTL_TRUST_MAX
 }
 
+/// Whether a page's existing text layer should be reused under `mode`.
+///
+/// `Always` relaxes the direction rule, not the length rule: an empty layer holds nothing to
+/// reuse, and copying it would turn a scanned page into a blank one.
+pub fn reuse_layer(text: &str, mode: TextLayer) -> bool {
+    match mode {
+        TextLayer::Never => false,
+        TextLayer::Always => has_text_layer(text),
+        TextLayer::Auto => text_layer_is_trustworthy(text),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Osd {
     pub rotate: i32,
@@ -712,9 +724,7 @@ pub fn run_document(
     let mut pending: Vec<usize> = Vec::new();
     for page in first..=last {
         let layer = &texts[page - 1];
-        let reusable = cfg.is_pdf
-            && cfg.text_layer != TextLayer::Never
-            && (cfg.text_layer == TextLayer::Always || text_layer_is_trustworthy(layer));
+        let reusable = cfg.is_pdf && reuse_layer(layer, cfg.text_layer);
         if reusable {
             let pdf = if cfg.to == "pdf" {
                 let p = page_dir.join(format!("page-{page:04}.pdf"));
@@ -864,6 +874,17 @@ mod tests {
         assert!(rtl_share(reversed) > 0.9);
         assert!(!text_layer_is_trustworthy(reversed));
         assert!(text_layer_is_trustworthy("Invoice ZX-2026-0042 total 1250.75 SAR"));
+    }
+
+    #[test]
+    fn always_reuses_an_arabic_layer_but_never_an_empty_one() {
+        let arabic = "بسم الله الرحمن الرحيم وزارة التربية والتعليم إدارة الاختبارات";
+        assert!(reuse_layer(arabic, TextLayer::Always));
+        assert!(!reuse_layer(arabic, TextLayer::Auto), "visual order is not reused by default");
+        assert!(!reuse_layer(arabic, TextLayer::Never));
+        assert!(!reuse_layer("   \n", TextLayer::Always), "an empty layer has nothing to reuse");
+        assert!(!reuse_layer("Page 4", TextLayer::Always), "a bare folio is not a page of text");
+        assert!(!reuse_layer("Invoice ZX-2026-0042 total 1250.75 SAR", TextLayer::Never));
     }
 
     #[test]

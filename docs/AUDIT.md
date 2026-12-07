@@ -347,7 +347,9 @@ come out reversed, and reusing it silently produced mirrored Arabic in the outpu
 Measured on a real Arabic PDF: `txtwrite` returns each line with the words in visual order,
 while Tesseract on the raster returns them in logical order. `auto` therefore recognises a page
 whose text is more than 5% right-to-left instead of reusing its layer; `--text-layer always`
-reuses it anyway, and `never` recognises every page. This is a deliberate quality decision, not
+reuses it anyway, and `never` recognises every page. `always` relaxes the direction rule only:
+a layer with no words in it is never reused, because copying it would turn a scanned page into
+a blank one. This is a deliberate quality decision, not
 a missing feature, and it is stated at the top of the module.
 
 ### Verified end to end, on a real 4-page mixed document
