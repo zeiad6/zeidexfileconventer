@@ -691,12 +691,21 @@ pub fn run_document(
 
     // 2. Decide which pages to process, and which need recognition.
     let (first, last) = match cfg.range {
-        Some((start, end)) => (start.max(1).min(count), end.unwrap_or(count).min(count)),
+        // A start past the end is a mistake worth reporting: clamping it would quietly read a
+        // page the user did not ask for. An end past the last page is clamped instead, because
+        // "2-" and "2-99" on a three-page file both mean "from page two to the end".
+        Some((start, end)) => {
+            if start < 1 || start > count || end.is_some_and(|e| e < start) {
+                let shown = match end {
+                    Some(e) => format!("{start}-{e}"),
+                    None => format!("{start}-"),
+                };
+                return Err(Error::Unsupported(format!("page range {shown} is outside 1-{count}")));
+            }
+            (start, end.unwrap_or(count).min(count))
+        }
         None => (1, count),
     };
-    if first > last {
-        return Err(Error::Unsupported(format!("page range {first}-{last} is outside 1-{count}")));
-    }
     let total = last - first + 1;
 
     let mut pages: Vec<Option<Page>> = vec![None; total];
