@@ -1,6 +1,11 @@
-//! Multi-package update and cryptographic signature verification system.
-//! Detects and verifies updates from zeidexsoft.com for every package the project ships:
-//! Android APK, Windows setup, Linux AppImage (x64/arm64) and macOS DMG (Intel/Apple Silicon).
+//! Release manifest parsing and SHA-256 verification.
+//!
+//! The manifest lists every package the project ships (Android APK, Windows setup, Linux
+//! AppImage, macOS DMG) with a SHA-256 that [`PackageUpdate::verify_file`] checks once a file
+//! has been downloaded. The `signature` / `signing_key_id` fields are carried through from the
+//! manifest for release tooling, but no signature verifier ships in this build: do not present
+//! them as checked. There is no automatic updater in the desktop app; the CLI `update`
+//! subcommand only prints the bundled manifest.
 
 use crate::sha256;
 use std::fs::File;

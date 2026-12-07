@@ -60,6 +60,20 @@ pub fn diagnose(tool: &str, stderr: &str) -> Option<Diagnosis> {
         });
     }
 
+    if tool.to_ascii_lowercase().contains("libreoffice")
+        && (lower.contains("source file could not be loaded")
+            || lower.contains("no export filter")
+            || lower.contains("no import filter"))
+    {
+        return Some(Diagnosis {
+            code: "office_component_missing",
+            message_en: "LibreOffice could not load this file: the Writer/Impress component or a matching filter is missing.",
+            message_ar: "تعذّر على LibreOffice تحميل هذا الملف: قد يكون مكوّن Writer/Impress أو مرشّح الصيغة غير مثبّت.",
+            hint_en: "Install the full LibreOffice suite (libreoffice-writer, libreoffice-impress) or export the file to PDF/DOCX from the app that created it.",
+            hint_ar: "ثبّت حزمة LibreOffice الكاملة (libreoffice-writer و libreoffice-impress) أو صدّر الملف إلى PDF/DOCX من التطبيق الذي أنشأه.",
+        });
+    }
+
     if lower.contains("invalid data found when processing input")
         || lower.contains("moov atom not found")
         || lower.contains("corrupt")
@@ -141,6 +155,12 @@ mod tests {
 
         let fonts = diagnose("LibreOffice", "Fontconfig error: Cannot find font 'Amiri'").unwrap();
         assert_eq!(fonts.code, "missing_fonts");
+
+        // Only the Calc component installed: Writer/Impress filters disappear and soffice says
+        // just "source file could not be loaded". That must explain the missing component.
+        let office = diagnose("LibreOffice", "Error: source file could not be loaded").unwrap();
+        assert_eq!(office.code, "office_component_missing");
+        assert!(office.hint_en.contains("libreoffice-writer"));
 
         let formatted = format_failure("Tesseract", "exit Some(1)", "Failed loading language 'ara'");
         assert!(formatted.contains("[missing_tessdata]"));

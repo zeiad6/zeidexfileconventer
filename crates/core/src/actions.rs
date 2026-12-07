@@ -17,13 +17,29 @@ pub fn save_beside(src: &Path, name: &str, data: &[u8]) -> Result<PathBuf> {
     crate::runner::write_new(&dir.join(name), data)
 }
 
-/// Shows the file selected in the system file manager.
+/// Shows the file selected in the system file manager. The path must exist: handing a stale or
+/// relative path to the opener turns a UI action into "open whatever the CWD points at".
 pub fn reveal(path: &Path) -> Result<()> {
+    if !path.is_absolute() {
+        return Err(Error::BadOption(format!("{} is not an absolute path", path.display())));
+    }
+    if !path.exists() {
+        return Err(Error::BadOption(format!("{} no longer exists", path.display())));
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         // explorer wants `/select,"C:\a b\c"` exactly; std's quoting of the whole arg breaks it.
-        Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn()?;
+        // A quote cannot appear in a Windows file name, but reject one anyway: it would split
+        // the raw argument and let the rest be read as another explorer switch.
+        let shown = path.to_string_lossy();
+        if shown.contains('"') || shown.contains('\n') || shown.contains('\r') {
+            return Err(Error::BadOption("the path contains characters explorer cannot take".into()));
+        }
+        let mut arg = std::ffi::OsString::from("/select,\"");
+        arg.push(path.as_os_str());
+        arg.push("\"");
+        Command::new("explorer").raw_arg(arg).spawn()?;
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -277,6 +293,15 @@ mod tests {
         let bytes: Vec<u8> = (0..256).map(|_| next_byte(&mut state)).collect();
         assert!(bytes.iter().any(|&b| b != bytes[0]), "the random pass is not a constant");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn reveal_refuses_relative_and_missing_paths_without_launching_anything() {
+        // These return before any opener is spawned, so the test is safe headless.
+        assert!(reveal(Path::new("relative.txt")).is_err());
+        let missing = std::env::temp_dir().join("zeidex-reveal-does-not-exist.txt");
+        let _ = fs::remove_file(&missing);
+        assert!(reveal(&missing).is_err());
     }
 
     #[test]

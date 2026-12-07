@@ -170,7 +170,81 @@ Not done, on purpose:
   keystore use `d24bf9df…`; a device carrying the former cannot install the latter in place.
   `android/RELEASING.md` records the upload and key-recovery steps.
 
-## Packaging
+## 8. Desktop hardening round (2026-11)
+
+Every item below was reproduced first, then fixed, and each fix carries a test. The Android
+app was not touched in this round.
+
+### Correctness
+
+| # | Finding | Fix |
+|---|---|---|
+| B1 | A legacy non-UTF-8 file name panicked the runner: `split_name()` built the output name with `to_str().unwrap()`. | `split_name()` keeps the stem as an `OsString` (`commit_new_survives_a_non_utf8_name`). The CLI reads `args_os()` and splits on `OsString`, so a name it cannot decode still converts. |
+| B2 | `PDF → XLSX` produced a file LibreOffice never wrote, or failed with a generic error. | Removed from `Category::Pdf::outputs()`; the planner refuses with "LibreOffice cannot import a PDF into a spreadsheet…" and `convert_ready("xlsx")` is false. LibreOffice registers `writer_pdf_import`, `impress_pdf_import` and `draw_pdf_import`, never `calc_pdf_import`. |
+| B3 | An office route with only part of LibreOffice installed failed as a generic "conversion failed". | `diagnostics::office_component_missing` names the missing Writer/Impress/Calc component in Arabic and English. |
+| B4 | `.livp` (an Apple Live Photo, which is a zip) was offered as an image input and failed at the engine. | Refused up front with the real remedy: rename to `.zip`, extract, convert the still or the `.mov`. |
+| B5 | UTF-16 subtitles decoded as mojibake; a subtitle with no cues wrote an empty file and reported success. | `subtitle::decode` honours UTF-16 LE/BE and UTF-8 BOMs; zero cues is an error (`utf16_subtitles_keep_their_text`, `a_file_without_cues_fails_instead_of_writing_an_empty_subtitle`). |
+| B6 | Dropping an empty folder finished "successfully" with no outputs. | The runner returns `no files found in <dir>` (`an_empty_folder_is_an_error_not_a_silent_success`). |
+| B7 | `dehaze` trusted PPM headers: a hostile width/height overflowed the pixel-count multiply. | Dimensions are range-checked and multiplied with `checked_mul` (`hostile_ppm_headers_are_rejected_without_overflowing`). |
+| B8 | A PNG whose recorded length did not match its data could be read as an image. | The size is validated per chunk (`a_size_that_does_not_match_its_png_is_rejected`). |
+
+### Security
+
+| # | Finding | Fix |
+|---|---|---|
+| B9 | `download_dragged_url` passed a dragged URL to `curl` with no scheme, extension or size limit, and could leave a temp file behind. | `DROP_EXTS` allowlist, 8 KB URL cap, 512 MB cap, `--proto =http,https -L` with redirect protocol enforcement, `--` terminator, null stdin, kill + cleanup on failure (`browser_drag_only_accepts_known_extensions`, `drag_downloads_reject_bad_schemes_and_types_before_spawning_curl`). |
+| B10 | `reveal` / `open_output_folder` would hand any string to `explorer`, `xdg-open` or `open`, including a relative path or one with a quote or newline. | Both require an absolute, existing path, reject `"`/newline, and pass arguments as `OsString` (`reveal_refuses_relative_and_missing_paths_without_launching_anything`, `folder_actions_refuse_bad_paths_before_launching_anything`). |
+| B11 | `open_url` opened whatever an error hint contained. | Allowlist of `http`, `https`, `mailto`; `ShellExecuteW` on Windows, `open` on macOS, `xdg-open` on Linux — no shell string. |
+| B12 | LocalDrop spent its stranger-pairing budget on silent TCP connections, so a port scan could lock pairing out. | `Fail::Ignored` for a connection that sends nothing within `HELLO_FIRST` (150 ms in tests, 1 s in production) (`silent_connections_do_not_spend_the_stranger_budget`). |
+| B13 | The engine manager extracted first and verified later, and two installs could write the same `engines/` tree. | SHA-256 is checked immediately before extraction, into a timestamped staging directory, under `INSTALLING: Mutex<()>`; the whisper model is re-verified on the same path. |
+| B14 | `move_no_replace`'s fallback could overwrite a file that appeared between the check and the rename. | The fallback claims the destination with `create_new` and copies, never `rename` over an existing name. |
+| B15 | The "copy error report" text included the home directory. | `health::format_error_report` redacts `HOME` / `USERPROFILE` (`error_report_hides_the_home_directory`). |
+
+### Jobs and UI
+
+- `Event::Start`/`Done` now carry byte counts, so the Job Center shows input size, output size,
+  percent and elapsed time from real events; a finished row is only marked done after the output
+  exists.
+- A failed row has Retry (`retry_job`, backed by `LAST_JOBS`) and "Remove from list" (UI only —
+  nothing is deleted from disk), plus collapsed technical details. An empty list explains itself.
+- Home shows a five-stage strip (Files → Operation → Options → Convert → Result) driven only by
+  real `start` / `done` / `failed` / `cancelled` events; a failure renders a failed result, never
+  a success.
+- Design tokens (`--space-*`, `--radius-*`, `--shadow-*`, `--text-*`, `--duration-*`,
+  `--ease-out`) replace repeated literals; `:root[dir="rtl"] .dir-glyph` mirrors only genuine
+  directional icons (`→` is a mapping glyph and is not flipped). File names and meta lines use
+  `dir="auto"`.
+
+### Packaging and CI
+
+- `packaging/verify-checksums.sh` re-hashes the files a sums file names under the dotted names
+  GitHub serves; it fails on a missing file, a tampered file or an empty list.
+- `packaging/windows/smoke-install.ps1` installs the setup silently, asserts `zeidex-app.exe`,
+  `uninstall.exe`, the unpacked `engines\ffmpeg.exe`, runs `ffmpeg -version`, waits for the first
+  window, stops the app, uninstalls and fails on leftovers.
+- CI: artifact uploads are gated to PRs and tags, fail when the file is missing
+  (`if-no-files-found: error`, no `continue-on-error`), every packaging job re-verifies the sums
+  against the served name, and a `security` job runs `cargo-audit` over all three lockfiles plus
+  `npm audit --omit=dev --audit-level=high`. `windows-install-smoke` runs the script above on the
+  uploaded artifact, and the tag build runs it before publishing.
+- Two advisories were cleared by updating the lockfile: `url` 2.5.8 → 2.5.9
+  (RUSTSEC-2026-0592) and `cookie` 0.18.2 → 0.18.3 (RUSTSEC-2026-0594).
+
+### Still open
+
+- Windows runtime evidence comes from the `windows-install-smoke` CI job. A local Linux host can
+  cross-build and pack the setup, which is not the same claim; see `docs/CI.md`.
+- No office route (PDF → DOCX/PPTX, DOCX → PPTX, ebook conversion) could be executed on the
+  audit host: only `libreoffice-calc-nogui` is installed, and all PDF imports fail with
+  "source file could not be loaded". The code path, the component diagnosis and the filter names
+  are verified; the conversion itself is not.
+- `whisper`, `rembg`, `libvips`, `zbarimg`, `qrencode`, `ebook-convert` and `qpdf` are not
+  installed on the audit host, so transcription, background removal, the vips path, barcode and
+  QR reading, ebooks and qpdf-based PDF editing were not executed here.
+- RustSec warnings with no fix available: unmaintained `chrono`, `proc-macro-error`, `zbus_names`,
+  `zvariant`, `zvariant_derive`; yanked `async-executor 1.14.0`, `clipboard-win 5.4.1`.
+
+
 
 - **One package per system.** Windows ships a single NSIS setup with `installMode: currentUser`,
   so it never asks for elevation and offers English and Arabic. Linux ships a single AppImage;

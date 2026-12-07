@@ -105,6 +105,55 @@ describe('jobs', () => {
     expect(h.calls.some((c) => c.cmd === 'open_output_folder' && c.args.path === '/out/v.mkv')).toBe(true);
   });
 
+  it('shows the input and output size and the elapsed time of a finished job', async () => {
+    const h = installTauri();
+    mount(<Jobs />);
+    await h.emit('job', { type: 'start', job: 4, index: 0, total: 1, file: 'photo.png', title: '→ JPG', bytes: 48200000 });
+    await h.emit('job', { type: 'done', job: 4, index: 0, output: '/out/photo.jpg', bytes: 12000000 });
+
+    const row = rows()[0];
+    expect(row.textContent).toContain('48.2 MB');
+    expect(row.textContent).toContain('→ 12.0 MB (25%)');
+    // Elapsed is formatted, never left as a raw millisecond count.
+    expect(row.textContent).toMatch(/\d+s/);
+  });
+
+  it('retries a failed job through the backend and drops the stale row', async () => {
+    const h = installTauri({ retry_job: 21 });
+    mount(<Jobs />);
+    await h.emit('job', { type: 'start', job: 5, index: 0, total: 1, file: 'a.pdf', title: '→ DOCX' });
+    await h.emit('job', { type: 'failed', job: 5, index: 0, error: 'LibreOffice is missing' });
+
+    const retry = [...rows()[0].querySelectorAll('button')].find((b) => b.textContent === 'Retry')!;
+    await h.click(retry);
+
+    expect(h.calls.some((c) => c.cmd === 'retry_job' && c.args.job === 5)).toBe(true);
+    expect(rows()).toHaveLength(0);
+  });
+
+  it('removes one row without touching the others or the output file', async () => {
+    const h = installTauri();
+    mount(<Jobs />);
+    await h.emit('job', { type: 'start', job: 6, index: 0, total: 2, file: 'a.png', title: '→ JPG' });
+    await h.emit('job', { type: 'done', job: 6, index: 0, output: '/out/a.jpg', bytes: 900 });
+    await h.emit('job', { type: 'start', job: 6, index: 1, total: 2, file: 'b.png', title: '→ JPG' });
+    await h.emit('job', { type: 'done', job: 6, index: 1, output: '/out/b.jpg', bytes: 800 });
+    expect(rows()).toHaveLength(2);
+
+    const dismiss = [...rows()[0].querySelectorAll('button')].find((b) => b.textContent === 'Remove from list')!;
+    await h.click(dismiss);
+
+    expect(rows()).toHaveLength(1);
+    // Dismissing is a UI action only: nothing on disk is deleted and no command is sent.
+    expect(h.calls.some((c) => c.cmd === 'delete' || c.cmd === 'remove_file')).toBe(false);
+  });
+
+  it('explains the empty list instead of showing a blank window', () => {
+    installTauri();
+    mount(<Jobs />);
+    expect(document.querySelector('main')!.textContent).toContain('No jobs yet');
+  });
+
   it('opens the Error Report modal with failed job details from Jobs window', async () => {
     const h = installTauri();
     mount(<Jobs />);

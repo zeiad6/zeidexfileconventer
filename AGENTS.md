@@ -15,7 +15,7 @@ Calibre, Tesseract, whisper.cpp, Real-ESRGAN, ZBar, qrencode, ExifTool, rhwp).
 | Path | What lives there |
 |------|------------------|
 | `crates/core` | Format registry, `Op` model, job planning, engine runner. **Zero dependencies**, builds and tests offline. |
-| `crates/cli` | `zeidex-cli`: `convert`, `describe`, `doctor`, `tool` subcommands. |
+| `crates/cli` | Package `zeidex-cli`; the binary it builds is **`zeidex-convert`** (`target/debug/zeidex-convert`), with `targets`, `convert`, `recipe`, `watch`, `tool`, `info`, `qr-make`, `tools`, `doctor`, `update`, `shred` and `integrate` subcommands. |
 | `crates/localdrop` | Encrypted local file handoff to a phone. Own workspace (see below). |
 | `app/` | Vite + React + TypeScript UI (`src/wheel`, `src/shelf`, `src/home`, `src/editor`, `src/jobs`), vitest suites under `test/`. |
 | `app/src-tauri` | The Tauri shell: commands (`describe`, `convert`, `doctor`, `install_engine`, drag hook), window setup. **Own workspace.** |
@@ -36,12 +36,15 @@ cover them.
 | `rustfmt --check --edition 2021 --config-path rustfmt.toml app/src-tauri/src/*.rs app/src-tauri/build.rs` | Formatting for the app crate (not in the root workspace) |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lints, warnings are errors |
 | `cargo test --workspace` | Core + CLI tests |
+| `cargo test --manifest-path crates/localdrop/Cargo.toml` | LocalDrop tests (own workspace) |
 | `cargo check --manifest-path app/src-tauri/Cargo.toml` | Compile the Tauri shell |
-| `cargo test --manifest-path app/src-tauri/Cargo.toml` | App-crate tests |
+| `cargo test --manifest-path app/src-tauri/Cargo.toml` | App-crate tests (Linux needs the webkit2gtk dev packages) |
 | `cd app && npx tsc --noEmit` | Type check the UI |
 | `cd app && npx vitest run` | UI tests (~70 s; the wheel suite waits out a real 3.4 s idle timer) |
 | `cd app && npm run build` | `tsc --noEmit` then `vite build` |
 | `bash packaging/fetch-engines.sh` | Stage Unix engines (set `ZEIDEX_ENGINE_COMPONENTS` to fetch a subset) |
+| `bash packaging/verify-checksums.sh SHA256SUMS-<platform>.txt DIR` | Re-hash the files a sums file names (served names, dots instead of spaces) |
+| `pwsh packaging/windows/smoke-install.ps1 -Setup <setup.exe>` | On real Windows: install silently, run a bundled engine, launch and wait for a window, uninstall, check for leftovers |
 | `python3 packaging/make-icons.py` | Re-render every app icon (PNG/ICO/ICNS) and the NSIS header/sidebar from `app/src-tauri/icons/icon.svg`, using the `icon-small.svg` optical variant for 16–24 px; needs `rsvg-convert` |
 
 ### Building the Windows installer from Linux
@@ -71,8 +74,12 @@ archive beside it for `windows/hooks.nsh`. `packaging/fetch-engines.sh` then has
 to restore the Unix tree, because both share `app/src-tauri/engines/`.
 
 CI (`.github/workflows/build.yml`) runs fmt, clippy, `cargo test --workspace`, the app crate
-checks, `tsc`, vitest and the bundles on `ubuntu-24.04` + `windows-latest`. Keep a change green
-against those steps before calling it done.
+checks, `tsc`, vitest, `cargo-audit` over all three lockfiles and `npm audit`, then the bundles
+on `ubuntu-24.04`, `windows-latest` and both macOS runners. A package artifact upload fails the
+run when the file is missing (no `continue-on-error`), the sums are re-verified against the
+names GitHub serves, and `windows-install-smoke` installs the uploaded setup, launches it and
+uninstalls it on a real Windows runner. Keep a change green against those steps before calling
+it done. A cross build from Linux still proves only that it compiles and packs.
 
 ## How conversion works
 
@@ -105,8 +112,14 @@ entry in `packaging/engines.json` with a verified SHA-256 and a block in both fe
   `ZEIDEX_PACK_ENGINES=1` (CI sets it; a plain run stays loose for `tauri dev`). NSIS cannot map
   a data block past 2 GB, and `app/src-tauri/windows/hooks.nsh` unpacks the archive during setup.
   Keep `7z.exe` and `7z.dll` out of the archive: the hook needs them.
-- The app never downloads anything at run time. An engine that is absent is either bundled or
-  installed by the user through the Engines panel's `install_engine` command.
+- Nothing is downloaded on startup. A missing engine is fetched only when the user asks for it
+  in the Engines panel (`install_engine`), and a file dragged from a browser is fetched only
+  after it is dropped. There is no automatic update check.
+- PDF → XLSX is not offered: LibreOffice registers no `calc_pdf_import` filter, so the planner
+  refuses it instead of producing a mislabeled file. `.livp` is refused for the same reason
+  (unsupported input, not a conversion failure). PDF → DOCX/PPTX and every office route need the
+  matching LibreOffice component (Writer/Impress/Calc); without it the job fails with the
+  `office_component_missing` diagnosis rather than a generic error.
 
 ## Conventions
 

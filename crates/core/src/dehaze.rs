@@ -93,7 +93,14 @@ fn read_pnm(data: &[u8], magic: &str, channels: usize) -> Option<(usize, usize, 
         return None;
     }
     let (w, h): (usize, usize) = (fields[1].parse().ok()?, fields[2].parse().ok()?);
-    let pixels = data.get(i + 1..i + 1 + w * h * channels)?.to_vec();
+    // A header is untrusted: refuse absurd sizes instead of overflowing the byte count or
+    // spending minutes on a "photo" the engine could never have decoded.
+    if w == 0 || h == 0 || w > 100_000 || h > 100_000 {
+        return None;
+    }
+    let len = w.checked_mul(h)?.checked_mul(channels)?;
+    let start = i.checked_add(1)?;
+    let pixels = data.get(start..start.checked_add(len)?)?.to_vec();
     Some((w, h, pixels))
 }
 
@@ -211,6 +218,16 @@ mod tests {
         assert_eq!(read_ppm(&commented), Some((2, 1, px)));
         assert!(read_ppm(b"P5\n1 1\n255\n\x00").is_none());
         assert_eq!(read_pgm(b"P5\n2 1\n255\n\x07\x09"), Some((2, 1, vec![7, 9])));
+    }
+
+    #[test]
+    fn hostile_ppm_headers_are_rejected_without_overflowing() {
+        // w*h*3 would overflow usize on 32-bit and allocate absurdly on any target.
+        assert!(read_ppm(b"P6\n4294967295 4294967295\n255\n").is_none());
+        assert!(read_ppm(b"P6\n1000000 1000000\n255\n").is_none());
+        assert!(read_ppm(b"P6\n0 10\n255\n").is_none());
+        // Truncated pixel data is still None, never a panic.
+        assert!(read_ppm(b"P6\n2 2\n255\n\x01\x02\x03").is_none());
     }
 
     #[test]

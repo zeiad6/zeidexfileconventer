@@ -10,8 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use zeidex_core::sha256;
 use zeidex_core::tools::{self, Tool};
@@ -180,11 +180,19 @@ fn fetch_and_verify(
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if stderr.is_empty() { format!("download failed ({})", out.status) } else { stderr });
     }
-    let file = fs::File::open(dest).map_err(|e| e.to_string())?;
-    let actual = sha256::of_reader(file).map_err(|e| e.to_string())?;
-    if !actual.eq_ignore_ascii_case(expected_sha256) {
+    verify_sha256(dest, expected_sha256).inspect_err(|_| {
         let _ = fs::remove_file(dest);
-        return Err(format!("SHA-256 mismatch: expected {expected_sha256}, got {actual}"));
+    })
+}
+
+/// Hashes `path` and compares it with the pinned digest. Called twice per install: once after
+/// the download and again immediately before extraction, so a file swapped in between (or a
+/// second installer racing on the same staging folder) never reaches the extractor.
+fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let actual = sha256::of_reader(file).map_err(|e| e.to_string())?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(format!("SHA-256 mismatch: expected {expected}, got {actual}"));
     }
     Ok(())
 }
@@ -329,13 +337,19 @@ fn mark_tree_executables(root: &Path) {
     }
 }
 
+/// One install at a time: two clicks (or a background batch plus a click) must not share a
+/// staging folder, where one could delete the archive the other is about to extract.
+static INSTALLING: Mutex<()> = Mutex::new(());
+
 /// Downloads, verifies SHA-256, extracts, and registers an optional engine inside the user's
 /// `app_local_data_dir/engines/` folder.
 pub fn download_and_install(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+    let _guard = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
     let tool = Tool::by_slug(id).ok_or_else(|| format!("unknown engine `{id}`"))?;
     let spec = download_spec(id).ok_or_else(|| format!("no portable archive configured for `{id}`"))?;
     let root = local_engines_dir(app)?;
-    let staging = root.join(format!(".staging-{id}-{}", std::process::id()));
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let staging = root.join(format!(".staging-{id}-{}-{stamp}", std::process::id()));
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
 
@@ -344,6 +358,9 @@ pub fn download_and_install(app: &AppHandle, id: &str) -> Result<PathBuf, String
         emit_stage(app, id, "downloading", None);
         fetch_and_verify(app, id, &spec.url, &spec.sha256, spec.size, &archive)?;
         emit_stage(app, id, "extracting", None);
+        // Re-hash immediately before the extractor opens the file: the first check only proves
+        // what the downloader wrote, not what is on disk at extraction time.
+        verify_sha256(&archive, &spec.sha256)?;
 
         let target = root.join(component_key(id));
         let _ = fs::remove_dir_all(&target);
@@ -358,6 +375,7 @@ pub fn download_and_install(app: &AppHandle, id: &str) -> Result<PathBuf, String
                 let tmp_model = staging.join(&model.name);
                 emit_stage(app, id, "downloading", Some(model.name.clone()));
                 fetch_and_verify(app, id, &model.url, &model.sha256, 0, &tmp_model)?;
+                verify_sha256(&tmp_model, &model.sha256)?;
                 fs::rename(&tmp_model, &model_dst).map_err(|e| e.to_string())?;
             }
         }

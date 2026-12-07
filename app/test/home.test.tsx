@@ -33,6 +33,32 @@ describe('home', () => {
     expect(need('view-convert').hidden).toBe(false);
   });
 
+  it('advances the conversion strip only on real job events', async () => {
+    const h = await open();
+    const stages = () => [...need('flowSteps').querySelectorAll('li')].map((li) => li.className);
+    // A pending selection already exists, so files are done and the operation is the next step.
+    expect(stages()).toEqual(['done', 'now', '', '', '']);
+
+    await h.emit('job', { type: 'start', job: 3, index: 0, total: 2, file: 'a.png', title: '→ JPG' });
+    expect(stages()).toEqual(['done', 'done', 'done', 'now', '']);
+
+    await h.emit('job', { type: 'done', job: 3, index: 0, output: '/out/a.jpg' });
+    expect(stages()).toEqual(['done', 'done', 'done', 'now', '']);
+
+    await h.emit('job', { type: 'done', job: 3, index: 1, output: '/out/b.jpg' });
+    expect(stages()).toEqual(['done', 'done', 'done', 'done', 'done']);
+    expect(need('flowSteps').parentElement!.textContent).toContain('open Jobs');
+  });
+
+  it('shows a failed result instead of claiming success', async () => {
+    const h = await open();
+    await h.emit('job', { type: 'start', job: 8, index: 0, total: 1, file: 'a.pdf', title: '→ DOCX' });
+    await h.emit('job', { type: 'failed', job: 8, index: 0, error: 'LibreOffice is missing' });
+    const result = [...need('flowSteps').querySelectorAll('li')].at(-1)!;
+    expect(result.className).toBe('now');
+    expect(need('flowSteps').parentElement!.textContent).toContain('Some files failed');
+  });
+
   it('offers an install button only for the engines that are missing', async () => {
     const h = await open();
     const row = (id: string) => need('engines').querySelector(`[data-engine="${id}"]`);

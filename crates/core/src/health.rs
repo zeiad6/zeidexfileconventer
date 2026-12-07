@@ -477,6 +477,32 @@ pub fn format_error_report(app_version: &str, summary: &HealthSummary, failed_jo
         }
     }
 
+    // A report is meant to be pasted into a public issue tracker. Engine paths and stderr carry
+    // the user's home directory (and with it their account name), so strip it here rather than
+    // asking every caller to remember.
+    redact_home(&out)
+}
+
+/// Replaces the user's home directory with `~` in a diagnostic report.
+fn redact_home(text: &str) -> String {
+    let mut out = text.to_string();
+    let mut homes: Vec<String> = Vec::new();
+    for key in ["HOME", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(key) {
+            let home = home.to_string_lossy().replace('\\', "/");
+            let trimmed = home.trim_end_matches('/');
+            if trimmed.len() > 3 {
+                homes.push(trimmed.to_string());
+            }
+        }
+    }
+    homes.sort_by_key(|h| std::cmp::Reverse(h.len()));
+    homes.dedup();
+    for home in homes {
+        out = out.replace(&home, "~");
+        // Paths may keep the platform separators the tool printed.
+        out = out.replace(&home.replace('/', "\\"), "~");
+    }
     out
 }
 
@@ -523,6 +549,31 @@ mod tests {
         assert!(!report.contains(r"\\?\"));
         assert!(report.contains("Failed loading language 'ara'"));
         assert!(report.contains("scan.pdf: exit 1"));
+    }
+
+    #[test]
+    fn error_report_hides_the_home_directory() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/tester".into());
+        let summary = HealthSummary {
+            profile: "lite",
+            os: "linux",
+            arch: "x86_64",
+            engines: vec![SmokeResult {
+                id: "ffmpeg",
+                name: "FFmpeg",
+                state: EngineHealthState::Healthy,
+                path: Some(format!("{home}/.local/share/zeidex/ffmpeg")),
+                version: Some("8.0".into()),
+                disk_bytes: None,
+                exit_code: Some(0),
+                stderr: String::new(),
+                note: String::new(),
+            }],
+            models: vec![],
+        };
+        let report = format_error_report("0.3.5", &summary, &[]);
+        assert!(!report.contains(&home), "the report leaked the account name: {report}");
+        assert!(report.contains('~'));
     }
 
     #[test]

@@ -130,6 +130,11 @@ pub enum Op {
     Ocr {
         to: String,
         lang: String,
+        /// Inclusive 1-based page window; `None` reads the whole document.
+        pages: Option<(usize, Option<usize>)>,
+        dpi: u32,
+        text_layer: crate::ocr::TextLayer,
+        rotation: crate::ocr::Rotation,
     },
     Trim {
         start: f64,
@@ -383,14 +388,27 @@ impl Op {
             "collage" => Op::Collage { across: int("across", 3)?.max(1), gap: int("gap", 16)? },
             "ocr" => {
                 let to = get("to").unwrap_or("pdf").to_string();
-                if to != "pdf" && to != "txt" {
+                if !["pdf", "txt", "md", "json"].contains(&to.as_str()) {
                     return Err(bad("to", &to));
                 }
                 let lang = get("lang").unwrap_or("eng").to_string();
                 if !lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '_') {
                     return Err(bad("lang", &lang));
                 }
-                Op::Ocr { to, lang }
+                let pages = match get("pages") {
+                    None => None,
+                    Some(v) => Some(crate::ocr::parse_range(v).ok_or_else(|| bad("pages", v))?),
+                };
+                let dpi = int("dpi", crate::ocr::DEFAULT_DPI)?.clamp(72, 600);
+                let text_layer = match get("text-layer").or_else(|| get("text_layer")) {
+                    None => crate::ocr::TextLayer::Auto,
+                    Some(v) => crate::ocr::TextLayer::parse(v).ok_or_else(|| bad("text-layer", v))?,
+                };
+                let rotation = match get("rotate") {
+                    None => crate::ocr::Rotation::Auto,
+                    Some(v) => crate::ocr::Rotation::parse(v).ok_or_else(|| bad("rotate", v))?,
+                };
+                Op::Ocr { to, lang, pages, dpi, text_layer, rotation }
             }
             "trim" => {
                 let start = time("start")?.unwrap_or(0.0);
@@ -777,7 +795,8 @@ pub fn parse_time(s: &str) -> Option<f64> {
         }
         total = total * 60.0 + v;
     }
-    (s.split(':').count() <= 3).then_some(total)
+    // `nan` and `inf` parse as f64; both would reach FFmpeg as `-ss NaN` / `1e999`.
+    (s.split(':').count() <= 3 && total.is_finite()).then_some(total)
 }
 
 /// `5MB`, `500k`, `1.5GB`, `1200` → bytes (decimal units, like file managers show).
@@ -791,7 +810,9 @@ pub fn parse_size(s: &str) -> Option<u64> {
         _ => (s, 1.0),
     };
     let v: f64 = num.trim().parse().ok()?;
-    (v > 0.0).then_some((v * mul) as u64)
+    let bytes = v * mul;
+    // A target size has to be a real byte count, not `inf` saturated to u64::MAX.
+    (bytes.is_finite() && bytes >= 1.0).then_some(bytes as u64)
 }
 
 pub fn parse_ratio(s: &str) -> Result<(u32, u32)> {
@@ -817,8 +838,9 @@ pub fn parse_rect(s: &str) -> Result<Rect> {
 
 pub fn parse_color(s: &str) -> Result<[u8; 3]> {
     let h = s.trim().trim_start_matches('#');
-    let h = if h.len() == 3 { h.chars().flat_map(|c| [c, c]).collect::<String>() } else { h.to_string() };
-    if h.len() != 6 {
+    let h: String = if h.chars().count() == 3 { h.chars().flat_map(|c| [c, c]).collect() } else { h.to_string() };
+    // Length is bytes; slicing a 6-byte non-ASCII string at 0/2/4 would split a character.
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(bad("color", s));
     }
     let p = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| bad("color", s));
@@ -1177,7 +1199,14 @@ pub const TOOLS: &[ToolDef] = &[
         label_ar: "استخراج النص OCR",
         cats: &[Image, Pdf],
         multi: false,
-        params: &[p("to", "Output: pdf / txt", "الناتج: pdf / txt", "pdf"), p("lang", "Language", "اللغة", "ara+eng")],
+        params: &[
+            p("to", "Output: pdf / txt / md / json", "الناتج: pdf / txt / md / json", "pdf"),
+            p("lang", "Language", "اللغة", "ara+eng"),
+            p("pages", "Pages (1-5, 3, 2-)", "الصفحات (1-5، 3، 2-)", ""),
+            p("dpi", "Raster DPI", "دقة التحويل", "300"),
+            p("rotate", "Rotation: auto / 0 / 90 / 180 / 270", "الدوران: auto / 0 / 90 / 180 / 270", "auto"),
+            p("text-layer", "Text layer: auto / always / never", "طبقة النص: auto / always / never", "auto"),
+        ],
     },
     ToolDef {
         id: "trim",
@@ -1501,6 +1530,11 @@ pub fn available<'a>(tools: impl IntoIterator<Item = &'a ToolDef>) -> Vec<&'a To
 /// anyway and the job died with "LibreOffice not found" after the drop.
 pub fn convert_ready(src: &std::path::Path, to: &str) -> bool {
     let Some(from) = crate::format::ext_of(src) else { return false };
+    // A .livp is a Live Photo package (a zip); no reader can open it, and the planner asks the
+    // user to unpack it rather than renaming an MP4 payload to the chosen extension.
+    if from == "livp" {
+        return false;
+    }
     let Some(cat) = crate::format::category_of_ext(&from) else { return false };
     let have = |t: Tool| tools::locate(t).is_some();
     match cat {
@@ -1517,7 +1551,10 @@ pub fn convert_ready(src: &std::path::Path, to: &str) -> bool {
             _ => have(Tool::Calibre),
         },
         Category::Pdf => match to {
-            "docx" | "pptx" | "xlsx" => have(Tool::LibreOffice),
+            // `xlsx` has no importer in LibreOffice's filter registry; offering it would fail
+            // after the drop. `docx`/`pptx` need Writer/Impress, which ship together normally.
+            "xlsx" => false,
+            "docx" | "pptx" => have(Tool::LibreOffice),
             "epub" | "md" => have(Tool::Calibre),
             _ => true,
         },

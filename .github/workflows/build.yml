@@ -50,6 +50,7 @@ jobs:
           sh -n packaging/linux/install.sh
           bash -n packaging/linux/build-appimage.sh
           bash -n packaging/checksums.sh
+          bash -n packaging/verify-checksums.sh
           python3 packaging/manifests/render-manifests.py --check
           # GitHub turns spaces in asset names into dots; the sums must use the same name
           # or `sha256sum -c` and install.sh both fail on a good download.
@@ -58,6 +59,13 @@ jobs:
           bash packaging/checksums.sh "$tmp/Zeidex Convert_9.9.9_x64.dmg" > "$tmp/sums.txt"
           grep -qx '[0-9a-f]\{64\}  Zeidex\.Convert_9\.9\.9_x64\.dmg' "$tmp/sums.txt" \
             || { cat "$tmp/sums.txt"; exit 1; }
+          # The verifier must accept the served name and reject a tampered file.
+          cp "$tmp/Zeidex Convert_9.9.9_x64.dmg" "$tmp/Zeidex.Convert_9.9.9_x64.dmg"
+          bash packaging/verify-checksums.sh "$tmp/sums.txt" "$tmp"
+          printf 'tampered' >> "$tmp/Zeidex.Convert_9.9.9_x64.dmg"
+          if bash packaging/verify-checksums.sh "$tmp/sums.txt" "$tmp" >/dev/null 2>&1; then
+            echo "verify-checksums.sh accepted a tampered file"; exit 1
+          fi
       - name: UI tests (React + jsdom)
         working-directory: app
         run: |
@@ -80,6 +88,31 @@ jobs:
           sudo apt-get install -y ffmpeg libvips-tools ghostscript gsfonts qpdf 7zip pandoc tesseract-ocr tesseract-ocr-eng libheif-plugin-aomenc libimage-exiftool-perl zbar-tools qrencode
           cargo build -p zeidex-cli
           bash packaging/smoke.sh target/debug/zeidex-convert
+
+  # --- Supply chain: the same advisory databases a release should be checked against ---
+  # cargo-audit fails on vulnerabilities and reports unmaintained/yanked crates as warnings
+  # (no fixed release exists for those, so failing on them would block every build).
+  security:
+    name: dependency scan
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit
+      - name: RustSec advisory scan (root workspace, LocalDrop, Tauri app)
+        run: |
+          cargo-audit audit
+          cargo-audit audit --file crates/localdrop/Cargo.lock
+          cargo-audit audit --file app/src-tauri/Cargo.lock
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: npm audit (shipped dependencies)
+        working-directory: app
+        run: npm audit --omit=dev --audit-level=high
 
   # --- Android: APK (the app lives in the android/ submodule) ---
   android-apk:
@@ -210,6 +243,18 @@ jobs:
           bash packaging/checksums.sh app/src-tauri/target/release/bundle/appimage/*.AppImage \
             > app/src-tauri/target/release/bundle/SHA256SUMS-linux-${{ matrix.arch }}.txt
           cat app/src-tauri/target/release/bundle/SHA256SUMS-linux-${{ matrix.arch }}.txt
+      - name: Verify checksums against the names GitHub serves
+        shell: bash
+        run: |
+          # The build tree keeps spaces, the sums file records dots. Stage a copy under the
+          # served name and hash that: it is the file a user downloads and runs.
+          stage="$(mktemp -d)"
+          for f in app/src-tauri/target/release/bundle/appimage/*.AppImage; do
+            cp "$f" "$stage/$(basename "$f" | tr ' ' '.')"
+          done
+          bash packaging/verify-checksums.sh \
+            "app/src-tauri/target/release/bundle/SHA256SUMS-linux-${{ matrix.arch }}.txt" "$stage"
+          rm -rf "$stage"
       - name: Package self-check (engines resolve inside the AppImage)
         run: |
           ./app/src-tauri/target/release/bundle/appimage/*.AppImage --appimage-extract >/dev/null
@@ -217,16 +262,18 @@ jobs:
           # under usr/lib is not stable, so name the directory instead of taking the first one.
           ZEIDEX_BUNDLE_DIR="$PWD/squashfs-root/usr/lib/Zeidex Convert" cargo test -p zeidex-core --test bundle
           rm -rf squashfs-root
+      # A missing package must fail the run, not warn: the whole point of building it on a PR is
+      # that someone can download and try it. The name carries the arch because both matrix
+      # legs upload here, and two artifacts cannot share one name.
       - name: Upload Artifact
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
-        continue-on-error: true
         with:
-          name: zeidex-convert-Linux
+          name: zeidex-convert-Linux-${{ matrix.arch }}
           path: |
             app/src-tauri/target/release/bundle/appimage/*.AppImage
             app/src-tauri/target/release/bundle/SHA256SUMS-linux-${{ matrix.arch }}.txt
-          if-no-files-found: ignore
+          if-no-files-found: error
       - name: Publish to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -239,7 +286,7 @@ jobs:
             app/src-tauri/target/release/bundle/appimage/*.AppImage \
             app/src-tauri/target/release/bundle/SHA256SUMS-linux-${{ matrix.arch }}.txt --clobber
 
-  # --- Windows: MSI (Group Policy / Intune) and NSIS setup (works on every Windows) ---
+  # --- Windows: NSIS setup (per-user, no UAC) ---
   windows-installers:
     name: package (Windows setup)
     needs: core
@@ -270,7 +317,7 @@ jobs:
         env:
           ZEIDEX_PACK_ENGINES: "1"
         run: ./packaging/fetch-engines.ps1
-      - name: Build MSI and NSIS setup
+      - name: Build NSIS setup
         working-directory: app
         run: npx tauri build --bundles nsis
       - name: Checksums
@@ -280,6 +327,16 @@ jobs:
           bash packaging/checksums.sh app/src-tauri/target/release/bundle/nsis/*-setup.exe \
             > app/src-tauri/target/release/bundle/SHA256SUMS-windows.txt
           cat app/src-tauri/target/release/bundle/SHA256SUMS-windows.txt
+      - name: Verify checksums against the names GitHub serves
+        shell: bash
+        run: |
+          stage="$(mktemp -d)"
+          for f in app/src-tauri/target/release/bundle/nsis/*-setup.exe; do
+            cp "$f" "$stage/$(basename "$f" | tr ' ' '.')"
+          done
+          bash packaging/verify-checksums.sh \
+            app/src-tauri/target/release/bundle/SHA256SUMS-windows.txt "$stage"
+          rm -rf "$stage"
       - name: Package self-check (engines resolve inside the setup)
         shell: bash
         run: |
@@ -292,16 +349,21 @@ jobs:
           # cygpath: rustc is a native Windows program and needs a D:\ path, not /d/... from bash.
           ZEIDEX_BUNDLE_DIR="$(cygpath -w "$PWD/nsis_out")" cargo test -p zeidex-core --test bundle
           rm -rf nsis_out
+      # The release upload below must never carry a setup nobody installed. Run the same
+      # install/launch/uninstall proof on the exact file before it leaves the runner.
+      - name: Install, launch and uninstall the setup that is about to be published
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: ./packaging/windows/smoke-install.ps1 -Setup (Get-ChildItem app/src-tauri/target/release/bundle/nsis -Filter '*-setup.exe').FullName
       - name: Upload Artifact
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
-        continue-on-error: true
         with:
           name: zeidex-convert-Windows
           path: |
             app/src-tauri/target/release/bundle/nsis/*-setup.exe
             app/src-tauri/target/release/bundle/SHA256SUMS-windows.txt
-          if-no-files-found: ignore
+          if-no-files-found: error
       - name: Publish to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -315,6 +377,38 @@ jobs:
           gh release upload "$TAG" \
             app/src-tauri/target/release/bundle/nsis/*-setup.exe \
             app/src-tauri/target/release/bundle/SHA256SUMS-windows.txt --clobber
+
+  # --- Windows: prove the shipped setup installs, launches and uninstalls on real Windows ---
+  # A cross-build from Linux and the NSIS self-check above prove the package packs; they say
+  # nothing about a clean machine. This job takes the artifact that would be published,
+  # verifies its checksum, installs it silently, waits for a window, runs a bundled engine and
+  # uninstalls. It only runs when the artifact exists (PRs and tags); a push to main still
+  # builds and self-checks the installer, but does not install it.
+  windows-install-smoke:
+    name: verify (Windows install + launch)
+    needs: windows-installers
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: zeidex-convert-Windows
+          path: dist
+      - name: Verify the downloaded artifact against its published checksum
+        shell: bash
+        run: |
+          cd dist
+          # Actions keeps the build name ("Zeidex Convert_..."); the sums file records the name
+          # GitHub serves ("Zeidex.Convert_..."). Rename the copy, then hash it.
+          for f in *-setup.exe; do mv "$f" "${f// /.}"; done
+          ls -l
+          bash ../packaging/verify-checksums.sh SHA256SUMS-windows.txt .
+      - name: Install, launch and uninstall
+        shell: pwsh
+        run: ./packaging/windows/smoke-install.ps1 -Setup (Get-ChildItem dist -Filter '*-setup.exe').FullName
 
   # --- macOS: DMG for Apple Silicon (macos-latest) and Intel (macos-15-intel) ---
   macos-dmg:
@@ -360,21 +454,29 @@ jobs:
           bash packaging/checksums.sh app/src-tauri/target/release/bundle/dmg/*.dmg \
             > app/src-tauri/target/release/bundle/SHA256SUMS-macos-${{ matrix.arch }}.txt
           cat app/src-tauri/target/release/bundle/SHA256SUMS-macos-${{ matrix.arch }}.txt
+      - name: Verify checksums against the names GitHub serves
+        run: |
+          stage="$(mktemp -d)"
+          for f in app/src-tauri/target/release/bundle/dmg/*.dmg; do
+            cp "$f" "$stage/$(basename "$f" | tr ' ' '.')"
+          done
+          bash packaging/verify-checksums.sh \
+            "app/src-tauri/target/release/bundle/SHA256SUMS-macos-${{ matrix.arch }}.txt" "$stage"
+          rm -rf "$stage"
       - name: Package self-check (engines resolve inside the app)
         run: |
           # $PWD: cargo runs the test binary from crates/core, so a relative path would miss.
           ZEIDEX_BUNDLE_DIR="$PWD/app/src-tauri/target/release/bundle/macos/Zeidex Convert.app/Contents/Resources" \
             cargo test -p zeidex-core --test bundle
       - name: Upload Artifact
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
-        continue-on-error: true
         with:
           name: zeidex-convert-macOS-${{ matrix.arch }}
           path: |
             app/src-tauri/target/release/bundle/dmg/*.dmg
             app/src-tauri/target/release/bundle/SHA256SUMS-macos-${{ matrix.arch }}.txt
-          if-no-files-found: ignore
+          if-no-files-found: error
       - name: Publish to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash

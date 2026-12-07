@@ -36,6 +36,7 @@ import {
   takePending,
   testAllEngines,
 } from '../lib/api';
+import { formatBytes } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import { MODES } from '../lib/geometry';
 import type {
@@ -44,6 +45,7 @@ import type {
   DiagnosticsReport,
   Engine,
   EngineDownloadProgress,
+  JobEvent,
   Mode,
   ModelStatus,
   WatchRule,
@@ -75,14 +77,6 @@ const RESIZE_STRIPS = ['North', 'South', 'East', 'West', 'NorthEast', 'NorthWest
 
 const base = (p: string) => p.split(/[\\/]/).pop() ?? p;
 
-function formatBytes(bytes?: number | null): string {
-  if (!bytes || bytes <= 0) return '';
-  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
-  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
-  if (bytes >= 1e3) return `${Math.round(bytes / 1e3)} KB`;
-  return `${bytes} B`;
-}
-
 const IS_MAC = /Mac/i.test(navigator.platform || navigator.userAgent);
 
 export function Home() {
@@ -110,6 +104,8 @@ export function Home() {
   const [about, setAbout] = useState(false);
   const [donate, setDonate] = useState(false);
   const [runError, setRunError] = useState('');
+  // The strip follows the newest job's real events; it never advances on a timer.
+  const [job, setJob] = useState<{ id: number; total: number; done: number; failed: number } | null>(null);
 
   const pathsRef = useRef(paths);
   pathsRef.current = paths;
@@ -183,6 +179,28 @@ export function Home() {
         if (p.type === 'drop') void load(p.paths);
       }),
     [load],
+  );
+
+  // The flow strip mirrors real job events, so a failure is shown as a failure.
+  useEffect(
+    () =>
+      safeListen<JobEvent>('job', (e) => {
+        if (e.type === 'start') {
+          setJob((prev) =>
+            prev && prev.id === e.job
+              ? { ...prev, total: Math.max(prev.total, e.total) }
+              : { id: e.job, total: e.total, done: 0, failed: 0 },
+          );
+        } else if (e.type === 'done' || e.type === 'failed') {
+          setJob((prev) => {
+            if (!prev || prev.id !== e.job) return prev;
+            return e.type === 'done' ? { ...prev, done: prev.done + 1 } : { ...prev, failed: prev.failed + 1 };
+          });
+        } else if (e.type === 'cancelled') {
+          setJob((prev) => (prev && prev.id === e.job ? null : prev));
+        }
+      }),
+    [],
   );
 
   // Backend events that make this window follow the rest of the app.
@@ -268,6 +286,15 @@ export function Home() {
     : '';
 
   const list = desc ? desc[mode] : [];
+  const running = job !== null && job.total > 0 && job.done + job.failed < job.total;
+  const settled = job !== null && job.total > 0 && !running;
+  const steps: Array<{ key: string; done: boolean; now: boolean }> = [
+    { key: 'flowFiles', done: paths.length > 0, now: paths.length === 0 },
+    { key: 'flowOperation', done: !!form || !!job, now: paths.length > 0 && !form && !job },
+    { key: 'flowOptions', done: !!job, now: !!form },
+    { key: 'flowConvert', done: settled, now: running },
+    { key: 'flowResult', done: settled && (job?.failed ?? 0) === 0, now: settled && (job?.failed ?? 0) > 0 },
+  ];
 
   const newWatchRule = () => {
     setView('settings');
@@ -365,6 +392,25 @@ export function Home() {
 
         <div className="views">
           <section className="view" id="view-convert" hidden={view !== 'convert' && view !== 'tools'}>
+            <ol className="flow" id="flowSteps" aria-label={t('flowLabel')}>
+              {steps.map((step, idx) => (
+                <li
+                  key={step.key}
+                  className={step.done ? 'done' : step.now ? 'now' : undefined}
+                  aria-current={step.now ? 'step' : undefined}
+                >
+                  <span className="dot" aria-hidden="true">
+                    {step.done ? '✓' : idx + 1}
+                  </span>
+                  {t(step.key)}
+                </li>
+              ))}
+            </ol>
+            {settled && (
+              <p className="hint" role="status">
+                {t((job?.failed ?? 0) > 0 ? 'flowFailedHint' : 'flowDoneHint')}
+              </p>
+            )}
             <section
               className={`drop${dropOver ? ' over' : ''}`}
               id="drop"
@@ -409,7 +455,7 @@ export function Home() {
             </section>
 
             <section className="sel" id="sel" hidden={!paths.length}>
-              <div className="files" id="files">
+              <div className="files" id="files" dir="auto">
                 {filesLine}
               </div>
               <div

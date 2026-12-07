@@ -12,6 +12,7 @@ pub mod hwaccel;
 pub mod ico;
 pub mod integrate;
 pub mod motion;
+pub mod ocr;
 pub mod ops;
 pub mod pdf;
 pub mod plan;

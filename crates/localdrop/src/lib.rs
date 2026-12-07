@@ -50,6 +50,10 @@ const TO_RECEIVER: u8 = 1;
 const TO_SENDER: u8 = 2;
 /// A connection must prove the key this fast, or it is treated as a stranger.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time an accepted socket gets to send its first byte. A port scan connects and says nothing;
+/// waiting the full [`HELLO_TIMEOUT`] on it would stall the real phone and, when counted as a
+/// stranger, let anyone on the LAN lock the pairing out with ten empty sockets.
+const HELLO_FIRST: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 1000 });
 /// Time the person on the phone has to read the file list and decide.
 const DECISION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Longest silence while bytes are flowing.
@@ -399,6 +403,9 @@ pub fn offer_on(ip: IpAddr, paths: &[PathBuf], device_name: &str) -> Result<Offe
 enum Fail {
     /// It never proved the key: keep waiting for the real phone.
     Stranger,
+    /// It never sent a byte (a port scan or a half-open socket). This is not a pairing attempt,
+    /// so it must not spend the stranger budget or the phone's waiting time.
+    Ignored,
     /// The phone was there and something went wrong: the offer is spent.
     Fatal(Error),
 }
@@ -443,6 +450,7 @@ impl Offer {
                 Ok((stream, _)) => match self.session(stream, cancel, &mut on) {
                     Ok(d) => return Ok(d),
                     Err(Fail::Fatal(e)) => return Err(e),
+                    Err(Fail::Ignored) => {}
                     Err(Fail::Stranger) => {
                         strangers += 1;
                         if strangers >= MAX_STRANGERS {
@@ -466,12 +474,20 @@ impl Offer {
         let setup = (|| -> io::Result<()> {
             stream.set_nonblocking(false)?;
             stream.set_nodelay(true)?;
-            stream.set_read_timeout(Some(HELLO_TIMEOUT))?;
+            stream.set_read_timeout(Some(HELLO_FIRST))?;
             stream.set_write_timeout(Some(IO_TIMEOUT))
         })();
         if setup.is_err() {
-            return Err(Fail::Stranger);
+            return Err(Fail::Ignored);
         }
+        // Nothing sent in the first moment means a scanner, not the phone: drop it without
+        // spending the stranger budget. The phone sends its HELLO as soon as TCP connects.
+        let mut first = [0u8; 1];
+        match stream.peek(&mut first) {
+            Ok(0) | Err(_) => return Err(Fail::Ignored),
+            Ok(_) => {}
+        }
+        stream.set_read_timeout(Some(HELLO_TIMEOUT)).map_err(|_| Fail::Ignored)?;
         let mut ch = Channel::new(stream, &self.link.key, true)?;
         let hello = ch.recv_text().map_err(|_| Fail::Stranger)?;
         let device = match hello.strip_prefix(MAGIC).and_then(|r| r.strip_prefix(" HELLO\n")) {
@@ -760,6 +776,26 @@ mod tests {
         let mut wrong = link.clone();
         wrong.key[0] ^= 1;
         assert!(connect(&wrong, "Intruder").is_err(), "a wrong key never sees the offer");
+
+        let session = connect(&link, "Phone").unwrap();
+        session.decline().unwrap();
+        assert_eq!(server.join().unwrap().unwrap(), Delivery::Declined { device: "Phone".into() });
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn silent_connections_do_not_spend_the_stranger_budget() {
+        let d = scratch("silent");
+        fs::write(d.join("a.txt"), b"hello").unwrap();
+        let offer = offer_on(LOOPBACK, &[d.join("a.txt")], "Desk").unwrap();
+        let link = offer.link().clone();
+        let (server, _) = serve_in_background(offer, Duration::from_secs(30));
+
+        // A port scan: many sockets that connect and never say anything. Before the fix each one
+        // waited HELLO_TIMEOUT and counted as a stranger, so ten of them locked the phone out.
+        let idle: Vec<TcpStream> = (0..MAX_STRANGERS + 2).map(|_| TcpStream::connect(link.addr).unwrap()).collect();
+        std::thread::sleep(Duration::from_millis((MAX_STRANGERS as u64 + 4) * 250));
+        drop(idle);
 
         let session = connect(&link, "Phone").unwrap();
         session.decline().unwrap();
