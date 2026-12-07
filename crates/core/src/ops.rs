@@ -391,7 +391,7 @@ impl Op {
                 if !["pdf", "txt", "md", "json"].contains(&to.as_str()) {
                     return Err(bad("to", &to));
                 }
-                let lang = get("lang").unwrap_or("eng").to_string();
+                let lang = get("lang").unwrap_or("ara+eng").to_string();
                 if !lang.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '_') {
                     return Err(bad("lang", &lang));
                 }

@@ -384,9 +384,9 @@ with a message when Ghostscript is absent, like the packaged-engine checks.
   are in logical order; the PDF layer is Tesseract's, not ours.
 - Accuracy on the fixture was good, not perfect: the date line came back as `2026][121[06` and
   an em dash as `[]`. Every page reports its mean confidence so a caller can tell.
-- `Op::parse` still defaults `lang` to `eng` while the tool definition advertises `ara+eng`;
-  a caller that omits `lang` gets English only. Left as found, because changing it changes the
-  CLI contract.
+- `Op::parse` used to default `lang` to `eng` while the tool definition advertised `ara+eng`, so
+  a caller that omitted `lang` silently got English only. Both now default to `ara+eng`; pass
+  `--lang eng` for an English-only document.
 
 ## 10. Both repositories, checked rather than assumed (2026-12)
 
