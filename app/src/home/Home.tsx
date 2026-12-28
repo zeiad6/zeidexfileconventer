@@ -9,6 +9,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ErrorReportModal } from '../components/ErrorReportModal';
+import { Icon } from '../components/Icon';
 import { ParamsForm } from '../components/ParamsForm';
 import {
   appWindow,
@@ -36,6 +37,7 @@ import {
   takePending,
   testAllEngines,
 } from '../lib/api';
+import { formatBytes } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import { MODES } from '../lib/geometry';
 import type {
@@ -44,6 +46,7 @@ import type {
   DiagnosticsReport,
   Engine,
   EngineDownloadProgress,
+  JobEvent,
   Mode,
   ModelStatus,
   WatchRule,
@@ -75,14 +78,6 @@ const RESIZE_STRIPS = ['North', 'South', 'East', 'West', 'NorthEast', 'NorthWest
 
 const base = (p: string) => p.split(/[\\/]/).pop() ?? p;
 
-function formatBytes(bytes?: number | null): string {
-  if (!bytes || bytes <= 0) return '';
-  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
-  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
-  if (bytes >= 1e3) return `${Math.round(bytes / 1e3)} KB`;
-  return `${bytes} B`;
-}
-
 const IS_MAC = /Mac/i.test(navigator.platform || navigator.userAgent);
 
 export function Home() {
@@ -110,6 +105,8 @@ export function Home() {
   const [about, setAbout] = useState(false);
   const [donate, setDonate] = useState(false);
   const [runError, setRunError] = useState('');
+  // The strip follows the newest job's real events; it never advances on a timer.
+  const [job, setJob] = useState<{ id: number; total: number; done: number; failed: number } | null>(null);
 
   const pathsRef = useRef(paths);
   pathsRef.current = paths;
@@ -183,6 +180,28 @@ export function Home() {
         if (p.type === 'drop') void load(p.paths);
       }),
     [load],
+  );
+
+  // The flow strip mirrors real job events, so a failure is shown as a failure.
+  useEffect(
+    () =>
+      safeListen<JobEvent>('job', (e) => {
+        if (e.type === 'start') {
+          setJob((prev) =>
+            prev && prev.id === e.job
+              ? { ...prev, total: Math.max(prev.total, e.total) }
+              : { id: e.job, total: e.total, done: 0, failed: 0 },
+          );
+        } else if (e.type === 'done' || e.type === 'failed') {
+          setJob((prev) => {
+            if (!prev || prev.id !== e.job) return prev;
+            return e.type === 'done' ? { ...prev, done: prev.done + 1 } : { ...prev, failed: prev.failed + 1 };
+          });
+        } else if (e.type === 'cancelled') {
+          setJob((prev) => (prev && prev.id === e.job ? null : prev));
+        }
+      }),
+    [],
   );
 
   // Backend events that make this window follow the rest of the app.
@@ -268,6 +287,15 @@ export function Home() {
     : '';
 
   const list = desc ? desc[mode] : [];
+  const running = job !== null && job.total > 0 && job.done + job.failed < job.total;
+  const settled = job !== null && job.total > 0 && !running;
+  const steps: Array<{ key: string; done: boolean; now: boolean }> = [
+    { key: 'flowFiles', done: paths.length > 0, now: paths.length === 0 },
+    { key: 'flowOperation', done: !!form || !!job, now: paths.length > 0 && !form && !job },
+    { key: 'flowOptions', done: !!job, now: !!form },
+    { key: 'flowConvert', done: settled, now: running },
+    { key: 'flowResult', done: settled && (job?.failed ?? 0) === 0, now: settled && (job?.failed ?? 0) > 0 },
+  ];
 
   const newWatchRule = () => {
     setView('settings');
@@ -304,16 +332,16 @@ export function Home() {
           <span className="topbar-title" id="viewTitle">
             {t(VIEW_TITLES[view])}
           </span>
-          <span className="hint" id="hook">
+          <span className="hint hook-note" id="hook" title={hookKey ? t(hookKey === 'hookOff' && IS_MAC ? 'hookOffMac' : hookKey) : undefined}>
             {hookKey ? t(hookKey === 'hookOff' && IS_MAC ? 'hookOffMac' : hookKey) : ''}
           </span>
         </div>
         <div className="header-actions">
           <button type="button" className="btn-subtle btn-donate" id="donateBtn" onClick={() => setDonate(true)}>
-            <span className="icon">❤️</span> <span>{t('donate')}</span>
+            <Icon name="heart" size={14} /> <span>{t('donate')}</span>
           </button>
           <button type="button" className="btn-subtle" id="aboutBtn" onClick={() => setAbout(true)}>
-            <span className="icon">ℹ️</span> <span>{t('about')}</span>
+            <Icon name="info" size={14} /> <span>{t('about')}</span>
           </button>
         </div>
       </header>
@@ -355,7 +383,7 @@ export function Home() {
           ))}
         </nav>
         <div className="rail-foot">
-          <button type="button" className="btn-subtle" id="langToggle" title="Switch language" onClick={toggle}>
+          <button type="button" className="btn-subtle" id="langToggle" title={t('switchLanguage')} onClick={toggle}>
             {t('langSwitch')}
           </button>
         </div>
@@ -365,6 +393,25 @@ export function Home() {
 
         <div className="views">
           <section className="view" id="view-convert" hidden={view !== 'convert' && view !== 'tools'}>
+            <ol className="flow" id="flowSteps" aria-label={t('flowLabel')}>
+              {steps.map((step, idx) => (
+                <li
+                  key={step.key}
+                  className={step.done ? 'done' : step.now ? 'now' : undefined}
+                  aria-current={step.now ? 'step' : undefined}
+                >
+                  <span className="dot" aria-hidden="true">
+                    {step.done ? '✓' : idx + 1}
+                  </span>
+                  {t(step.key)}
+                </li>
+              ))}
+            </ol>
+            {settled && (
+              <p className="hint" role="status">
+                {t((job?.failed ?? 0) > 0 ? 'flowFailedHint' : 'flowDoneHint')}
+              </p>
+            )}
             <section
               className={`drop${dropOver ? ' over' : ''}`}
               id="drop"
@@ -395,6 +442,9 @@ export function Home() {
                 }
               }}
             >
+              <span className="drop-icon" aria-hidden="true">
+                <Icon name="plus" size={22} />
+              </span>
               <p>{t('drop')}</p>
               <button
                 type="button"
@@ -409,7 +459,7 @@ export function Home() {
             </section>
 
             <section className="sel" id="sel" hidden={!paths.length}>
-              <div className="files" id="files">
+              <div className="files" id="files" dir="auto">
                 {filesLine}
               </div>
               <div
@@ -522,7 +572,7 @@ export function Home() {
               {shelfFiles.length ? (
                 shelfFiles.map((path) => (
                   <li key={path}>
-                    <span className="name" title={path}>
+                    <span className="name" title={path} dir="auto">
                       {base(path)}
                     </span>
                     <button type="button" onClick={() => void openInHome([path])}>
@@ -543,7 +593,7 @@ export function Home() {
               {watchRules.length ? (
                 watchRules.map((rule) => (
                   <div className="watch-item" key={`${rule.dir}:${rule.steps}`}>
-                    <span className="dir" title={rule.dir}>
+                    <span className="dir" title={rule.dir} dir="auto">
                       {rule.dir || '—'}
                     </span>
                     <code>{`${rule.exts || '*'} → ${rule.steps || '—'}`}</code>
@@ -628,7 +678,7 @@ export function Home() {
                   <button
                     type="button"
                     id="viewEngineReportBtn"
-                    className={engines.some((e) => e.health === 'broken') ? 'border-bad/60 bad' : undefined}
+                    className={engines.some((e) => e.health === 'broken') ? 'border-destructive/60 bad' : undefined}
                     onClick={async () => {
                       setReportOpen(true);
                       if (!diagReport) {
@@ -650,7 +700,16 @@ export function Home() {
                   </button>
                 </div>
               </div>
+              <div className="table-wrap">
               <table className="engines">
+                <thead>
+                  <tr>
+                    <th scope="col">{t('colStatus')}</th>
+                    <th scope="col">{t('colEngine')}</th>
+                    <th scope="col">{t('colLocation')}</th>
+                    <th scope="col">{t('colActions')}</th>
+                  </tr>
+                </thead>
                 <tbody id="engines">
                   {engines.map((engine) => {
                     const dl = downloading[engine.id];
@@ -668,12 +727,12 @@ export function Home() {
                       engine.health === 'broken' ? 'bad' : engine.path && engine.health !== 'missing' ? 'ok' : 'bad';
                     const statusIcon =
                       engine.health === 'healthy'
-                        ? '🟢'
+                        ? 'check'
                         : engine.health === 'broken'
-                          ? '🔴'
+                          ? 'alert'
                           : engine.path
-                            ? '✓'
-                            : '🟡';
+                            ? 'check'
+                            : 'circle';
                     const dlLabel = dl
                       ? dl.stage === 'extracting'
                         ? t('extracting')
@@ -700,7 +759,7 @@ export function Home() {
                     return (
                       <tr key={engine.id} data-health={engine.health ?? (engine.path ? 'installed' : 'missing')}>
                         <td className={statusClass} title={t(statusKey)}>
-                          {statusIcon}
+                          <Icon name={statusIcon} size={14} />
                         </td>
                         <td>
                           <div>{engine.name}</div>
@@ -788,17 +847,18 @@ export function Home() {
                   })}
                 </tbody>
               </table>
+              </div>
               {models.length > 0 && (
-                <div className="mt-3 rounded-lg border border-line bg-bg p-2.5" id="modelsSummary">
+                <div className="mt-3 rounded-lg border border-border bg-background p-2.5" id="modelsSummary">
                   <strong className="mb-1.5 block text-xs">{t('modelsLabel')}</strong>
                   <div className="flex flex-wrap gap-2 text-xs">
                     {models.map((m) => (
                       <span
                         key={m.id}
-                        className={`inline-flex items-center gap-1 rounded border border-line px-2 py-0.5 ${m.present ? 'ok' : 'bad'}`}
+                        className={`inline-flex items-center gap-1 rounded border border-border px-2 py-0.5 ${m.present ? 'ok' : 'bad'}`}
                         title={m.path ?? ''}
                       >
-                        <span>{m.present ? '✓' : '✗'}</span>
+                        <span>{m.present ? <Icon name="check" size={12} /> : <Icon name="x" size={12} />}</span>
                         <span>{ar ? m.label_ar : m.label}</span>
                         {m.disk_bytes ? <span className="hint">({formatBytes(m.disk_bytes)})</span> : null}
                       </span>

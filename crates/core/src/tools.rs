@@ -121,7 +121,8 @@ impl Tool {
                 Tool::Calibre => &["ebook-convert.exe"],
                 Tool::Tesseract => &["tesseract.exe"],
                 Tool::Whisper => &["whisper-cli.exe", "whisper.exe"],
-                Tool::ExifTool => &["exiftool.exe", "exiftool(-k).exe"],
+                // The conda-forge build ships a Perl batch wrapper; the official zip ships exiftool.exe.
+                Tool::ExifTool => &["exiftool.exe", "exiftool.bat", "exiftool(-k).exe"],
                 Tool::Zbar => &["zbarimg.exe"],
                 Tool::Qrencode => &["qrencode.exe"],
                 Tool::RealEsrgan => &["realesrgan-ncnn-vulkan.exe"],
@@ -329,7 +330,10 @@ impl Tool {
                     Tool::Pandoc => dirs.push(root.join("Pandoc")),
                     Tool::Ghostscript => dirs.extend(versioned_bins(&root.join("gs"), "")),
                     Tool::Qpdf => dirs.extend(versioned_bins(root, "qpdf")),
-                    Tool::ExifTool => dirs.push(root.join("exiftool")),
+                    Tool::ExifTool => {
+                        dirs.push(root.join("ExifTool"));
+                        dirs.push(root.join("exiftool"));
+                    }
                     Tool::Zbar => {
                         dirs.push(root.join("ZBar").join("bin"));
                         dirs.push(root.join("zbar").join("bin"));
@@ -354,6 +358,16 @@ impl Tool {
                     Tool::Qrencode => dirs.push(root.join("qrencode")),
                     _ => {}
                 }
+            }
+            // Package managers put shims here and do not always extend the inherited PATH.
+            if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+            }
+            if let Some(home) = env::var_os("USERPROFILE").map(PathBuf::from) {
+                dirs.push(home.join("scoop").join("shims"));
+            }
+            if let Some(program_data) = env::var_os("ProgramData").map(PathBuf::from) {
+                dirs.push(program_data.join("chocolatey").join("bin"));
             }
         } else if cfg!(target_os = "macos") {
             // A .app bundle is not on PATH; its executable lives under Contents/MacOS.
@@ -616,9 +630,23 @@ fn relocated_env(bin: &Path) -> Option<(&'static str, PathBuf)> {
     Some((key, normalize_engine_path(&dir)))
 }
 
+/// A file the OS can execute. On Unix a downloaded script without `chmod +x` is not a tool;
+/// treating it as one turns a clear "missing engine" into an opaque permission error.
+fn is_executable(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        p.is_file() && std::fs::metadata(p).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
-    env::split_paths(&path).map(|d| normalize_engine_path(&d.join(name))).find(|p| p.is_file())
+    env::split_paths(&path).map(|d| normalize_engine_path(&d.join(name))).find(|p| is_executable(p))
 }
 
 /// Every place `tool` may live, in lookup order: explicit override, the package, PATH, then the
@@ -631,14 +659,14 @@ fn candidates_in(tool: Tool, bundles: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let names = tool.names();
     out.extend(
-        env::var_os(tool.env_key()).map(PathBuf::from).map(|p| normalize_engine_path(&p)).filter(|p| p.is_file()),
+        env::var_os(tool.env_key()).map(PathBuf::from).map(|p| normalize_engine_path(&p)).filter(|p| is_executable(p)),
     );
     for dir in bundles {
-        out.extend(names.iter().map(|n| normalize_engine_path(&dir.join(n))).filter(|p| p.is_file()));
+        out.extend(names.iter().map(|n| normalize_engine_path(&dir.join(n))).filter(|p| is_executable(p)));
     }
     out.extend(names.iter().filter_map(|n| which(n)));
     for dir in tool.known_dirs() {
-        out.extend(names.iter().map(|n| normalize_engine_path(&dir.join(n))).filter(|p| p.is_file()));
+        out.extend(names.iter().map(|n| normalize_engine_path(&dir.join(n))).filter(|p| is_executable(p)));
     }
     out.dedup();
     out
@@ -750,17 +778,26 @@ pub fn broken_engines() -> Vec<(Tool, PathBuf)> {
     rows
 }
 
-/// whisper.cpp model: `ZEIDEX_WHISPER_MODEL`, else the first `*.bin` in a bundled `models/` dir.
+/// whisper.cpp model: `ZEIDEX_WHISPER_MODEL`, else the first bundled `ggml-*.bin`.
 pub fn whisper_model() -> Option<PathBuf> {
     if let Some(p) = env::var_os("ZEIDEX_WHISPER_MODEL").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(normalize_engine_path(&p));
     }
-    bundled_model("bin")
+    // Only `ggml-*` files are whisper.cpp weights; other .bin files in the folder are not.
+    bundled_model_where("bin", |name| name.starts_with("ggml-"))
+}
+
+fn is_model_file(path: &Path, ext: &str, accept: &impl Fn(&str) -> bool) -> bool {
+    path.extension().is_some_and(|e| e == ext) && path.file_name().and_then(|n| n.to_str()).is_some_and(accept)
 }
 
 /// First `*.<ext>` in a bundled `models/` dir (also checks `<exe_dir>/models` so standalone
 /// CLI binaries never depend on the caller's working directory).
 fn bundled_model(ext: &str) -> Option<PathBuf> {
+    bundled_model_where(ext, |_| true)
+}
+
+fn bundled_model_where(ext: &str, accept: impl Fn(&str) -> bool) -> Option<PathBuf> {
     let mut dirs = bundle_dirs();
     if let Some(exe_dir) = env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
         dirs.push(normalize_engine_path(&exe_dir));
@@ -770,7 +807,7 @@ fn bundled_model(ext: &str) -> Option<PathBuf> {
         .filter_map(|d| d.read_dir().ok())
         .flat_map(|rd| rd.flatten())
         .map(|e| normalize_engine_path(&e.path()))
-        .find(|p| p.extension().is_some_and(|e| e == ext))
+        .find(|p| is_model_file(p, ext, &accept))
 }
 
 /// Real-ESRGAN networks: `ZEIDEX_REALESRGAN_MODELS`, else the `models` folder beside the
@@ -898,6 +935,17 @@ mod tests {
         assert_eq!(relocated_env(&root.join("bin").join("tesseract")), None, "no data tree, no variable");
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn whisper_models_require_the_ggml_prefix() {
+        let other = Path::new("voices.bin");
+        let weight = Path::new("ggml-medium.bin");
+        assert!(!is_model_file(other, "bin", &|name| name.starts_with("ggml-")));
+        assert!(is_model_file(weight, "bin", &|name| name.starts_with("ggml-")));
+        assert!(!is_model_file(weight, "onnx", &|name| name.starts_with("ggml-")));
+        // rembg accepts any .onnx model name.
+        assert!(is_model_file(Path::new("u2net.onnx"), "onnx", &|_| true));
     }
 
     #[test]

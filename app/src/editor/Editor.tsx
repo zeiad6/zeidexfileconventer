@@ -19,6 +19,7 @@ import {
   saveAnnotation,
 } from '../lib/api';
 import { useI18n } from '../lib/i18n';
+import { Icon } from '../components/Icon';
 import type { Clip, EditorState, Point } from '../lib/types';
 
 interface Box {
@@ -801,7 +802,7 @@ export function Editor() {
           {controls()}
         </div>
         <span className="spacer" />
-        <button type="button" className="btn-subtle" id="langToggle" title="Switch language" onClick={toggle}>
+        <button type="button" className="btn-subtle" id="langToggle" title={t('switchLanguage')} onClick={toggle}>
           {t('langSwitch')}
         </button>
         <button id="undo" hidden={undoHidden} onClick={undo}>
@@ -838,7 +839,7 @@ export function Editor() {
                 <div className="page-n">{`${i + 1} · ${origin}p${page.n}`}</div>
                 <div className="page-tools">
                   <button type="button" title={t('moveLeft')} onClick={() => movePage(i, i - 1)}>
-                    ◀
+                    <Icon name="skipBack" size={14} />
                   </button>
                   <button
                     type="button"
@@ -847,7 +848,7 @@ export function Editor() {
                       setPages((list) => list.map((item, at) => (at === i ? { ...item, rot: (item.rot + 90) % 360 } : item)))
                     }
                   >
-                    ⟳
+                    <Icon name="repeat" size={14} />
                   </button>
                   <button
                     type="button"
@@ -856,13 +857,13 @@ export function Editor() {
                       setPages((list) => [...list.slice(0, i + 1), { ...page }, ...list.slice(i + 1)])
                     }
                   >
-                    ⧉
+                    <Icon name="copy" size={14} />
                   </button>
                   <button type="button" title={t('remove')} onClick={() => setPages((list) => list.filter((_, at) => at !== i))}>
-                    ✕
+                    <Icon name="x" size={14} />
                   </button>
                   <button type="button" title={t('moveRight')} onClick={() => movePage(i, i + 1)}>
-                    ▶
+                    <Icon name="skipForward" size={14} />
                   </button>
                 </div>
               </div>
@@ -872,18 +873,18 @@ export function Editor() {
         <div id="clips" className="clips" hidden={!joining}>
           {clips.map((clip, i) => (
             <div className="clip-card" key={`${clip.path}-${i}`}>
-              {clip.thumb ? <img src={clip.thumb} alt="" /> : <div className="clip-audio">♪</div>}
+              {clip.thumb ? <img src={clip.thumb} alt="" /> : <div className="clip-audio"><Icon name="music" size={28} /></div>}
               <div className="page-n">{`${i + 1} · ${clip.name}`}</div>
               <div className="page-n">{clock(clip.duration)}</div>
               <div className="page-tools">
                 <button type="button" title={t('moveLeft')} onClick={() => moveClip(i, i - 1)}>
-                  ◀
+                  <Icon name="skipBack" size={14} />
                 </button>
                 <button type="button" title={t('remove')} onClick={() => setClips((list) => list.filter((_, at) => at !== i))}>
-                  ✕
+                  <Icon name="x" size={14} />
                 </button>
                 <button type="button" title={t('moveRight')} onClick={() => moveClip(i, i + 1)}>
-                  ▶
+                  <Icon name="skipForward" size={14} />
                 </button>
               </div>
             </div>
@@ -912,22 +913,22 @@ export function Editor() {
           max={st?.duration ?? 0}
           step={st?.fps ? 1 / st.fps : 1 / 25}
           value={now}
-          aria-label="time"
+          aria-label={t('time')}
           onChange={(e) => seek(Number(e.target.value))}
         />
         <div className="tl-row">
           <button id="back1s" type="button" title="-1 s" onClick={() => seek(latest.current.now - 1)}>
-            ⏪
+            <Icon name="skipBack" size={14} />
           </button>
           <button id="back1f" type="button" title="-1 frame" onClick={() => seek(latest.current.now - frame())}>
-            ◀
+            <Icon name="skipBack" size={14} />
           </button>
           <strong id="clock">{clock(now)}</strong>
           <button id="fwd1f" type="button" title="+1 frame" onClick={() => seek(latest.current.now + frame())}>
-            ▶
+            <Icon name="skipForward" size={14} />
           </button>
           <button id="fwd1s" type="button" title="+1 s" onClick={() => seek(latest.current.now + 1)}>
-            ⏩
+            <Icon name="skipForward" size={14} />
           </button>
           <span className="spacer" />
           <button id="setStart" type="button" hidden={st?.tool !== 'trim'} onClick={setStart}>

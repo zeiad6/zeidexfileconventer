@@ -18,9 +18,9 @@ use std::thread;
 /// different units interleave.
 #[derive(Debug)]
 pub enum Event {
-    Start { index: usize, total: usize, file: String },
+    Start { index: usize, total: usize, file: String, bytes: u64 },
     Progress { index: usize, fraction: f32 },
-    Done { index: usize, output: PathBuf },
+    Done { index: usize, output: PathBuf, bytes: u64 },
     Failed { index: usize, file: String, error: String },
 }
 
@@ -105,8 +105,10 @@ pub fn run_with_control(
     inputs: &[PathBuf],
     parallel: usize,
     control: Arc<JobControl>,
-    on: impl FnMut(Event) + Send,
+    mut on: impl FnMut(Event) + Send,
 ) -> Vec<Result<PathBuf>> {
+    let had_inputs = !inputs.is_empty();
+    let first_input = inputs.first().cloned();
     let raw_inputs: Vec<PathBuf> = if matches!(op, Op::Archive { .. } | Op::Duplicates { .. }) {
         inputs.to_vec()
     } else {
@@ -116,6 +118,19 @@ pub fn run_with_control(
         .iter()
         .map(|p| tools::normalize_engine_path(&std::path::absolute(p).unwrap_or_else(|_| p.clone())))
         .collect();
+    // Dropping a folder expands to its files; an empty folder would otherwise "succeed" with
+    // no output and no message, which reads as if the app did nothing wrong.
+    if inputs.is_empty() {
+        let (file, what) = if had_inputs {
+            let path = first_input.unwrap_or_default();
+            let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            (file, format!("no files found in {}", path.display()))
+        } else {
+            (String::new(), "no input files".to_string())
+        };
+        on(Event::Failed { index: 0, file, error: what.clone() });
+        return vec![Err(Error::BadOption(what))];
+    }
     let mut dirs: Vec<&Path> = inputs.iter().filter_map(|p| p.parent()).collect();
     dirs.sort();
     dirs.dedup();
@@ -136,7 +151,8 @@ pub fn run_with_control(
                 let index = next.fetch_add(1, Ordering::Relaxed);
                 let Some(unit) = units.get(index) else { break };
                 let file = unit[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                emit(Event::Start { index, total, file: file.clone() });
+                let bytes = unit.iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
+                emit(Event::Start { index, total, file: file.clone(), bytes });
                 let r = if control.is_cancelled() {
                     Err(Error::Unsupported("cancelled".into()))
                 } else {
@@ -145,7 +161,10 @@ pub fn run_with_control(
                     })
                 };
                 match &r {
-                    Ok(p) => emit(Event::Done { index, output: p.clone() }),
+                    Ok(p) => {
+                        let bytes = output_bytes(p);
+                        emit(Event::Done { index, output: p.clone(), bytes });
+                    }
                     Err(e) => emit(Event::Failed { index, file, error: e.to_string() }),
                 }
                 *results[index].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
@@ -165,6 +184,17 @@ pub fn run_with_control(
 static JOB: AtomicUsize = AtomicUsize::new(0);
 /// Serialises "pick a free name + rename" so parallel units never claim the same name.
 static PLACE: Mutex<()> = Mutex::new(());
+
+/// Bytes of a finished output: the file itself, or every file in a produced folder.
+fn output_bytes(output: &Path) -> u64 {
+    if output.is_dir() {
+        fs::read_dir(output)
+            .map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
+            .unwrap_or(0)
+    } else {
+        fs::metadata(output).map(|m| m.len()).unwrap_or(0)
+    }
+}
 
 fn run_unit_controlled(
     op: &Op,
@@ -400,9 +430,15 @@ fn exec_controlled(step: &Step, control: Option<&JobControl>, report: &mut dyn F
         Step::Copy { src, dst } => Ok(fs::copy(src, dst).map(|_| ())?),
         Step::WriteFile { path, contents } => Ok(fs::write(path, contents)?),
         Step::Subtitle { src, dst, shift_ms } => {
-            let text = String::from_utf8_lossy(&fs::read(src)?).into_owned();
+            let text = subtitle::decode(&fs::read(src)?);
             let to = dst.extension().and_then(|e| e.to_str()).unwrap_or("srt");
             let mut cues = subtitle::parse(&text);
+            if cues.is_empty() {
+                return Err(Error::Failed {
+                    tool: "Subtitle".into(),
+                    detail: "no subtitle cues were found: the file is empty or not SRT/WebVTT".into(),
+                });
+            }
             subtitle::shift(&mut cues, *shift_ms);
             Ok(fs::write(dst, subtitle::write(&cues, to))?)
         }
@@ -422,6 +458,13 @@ fn exec_controlled(step: &Step, control: Option<&JobControl>, report: &mut dyn F
             let data = jpegs.iter().map(fs::read).collect::<std::io::Result<Vec<_>>>()?;
             let mut out = fs::File::create(dst)?;
             Ok(pdf::jpegs_to_pdf(&data, &mut out)?)
+        }
+        Step::OcrDocument { src, out, work, cfg } => {
+            let report = crate::ocr::run_document(src, out, work, cfg, report)?;
+            if !report.failed.is_empty() {
+                eprintln!("OCR: {}", report.summary());
+            }
+            Ok(())
         }
         Step::ExtractMotion { src, dst } => crate::motion::extract_motion_video(src, dst),
         Step::SmallestUnder { target, candidates, dst } => {
@@ -488,7 +531,7 @@ fn append_tessdata_dir(args: &[OsString], dir: &Path) -> Vec<OsString> {
     out
 }
 
-fn command(bin: &Path) -> Command {
+pub(crate) fn command(bin: &Path) -> Command {
     let bin = tools::normalize_engine_path(bin);
     #[allow(unused_mut)]
     let mut cmd = Command::new(&bin);
@@ -514,6 +557,20 @@ fn run_tool(
     run_tool_controlled(tool, args, cwd, progress_secs, None, report)
 }
 
+/// Resolves a tool and prepares its arguments exactly as the runner does: Windows verbatim
+/// prefixes stripped, and Tesseract pointed at a bundled `tessdata` directory. Shared with
+/// [`crate::ocr`], which drives the same engines page by page.
+pub(crate) fn engine_args(tool: Tool, args: &[OsString]) -> Result<(PathBuf, Vec<OsString>)> {
+    let bin = tools::normalize_engine_path(&tools::require(tool)?);
+    let mut normalized_args: Vec<OsString> = args.iter().map(normalize_arg).collect();
+    if tool == Tool::Tesseract {
+        if let Some(("TESSDATA_PREFIX", dir)) = tools::bundled_env(&bin) {
+            normalized_args = append_tessdata_dir(&normalized_args, &dir);
+        }
+    }
+    Ok((bin, normalized_args))
+}
+
 fn run_tool_controlled(
     tool: Tool,
     args: &[OsString],
@@ -522,13 +579,7 @@ fn run_tool_controlled(
     control: Option<&JobControl>,
     report: &mut dyn FnMut(f32),
 ) -> Result<()> {
-    let bin = tools::normalize_engine_path(&tools::require(tool)?);
-    let mut normalized_args: Vec<OsString> = args.iter().map(normalize_arg).collect();
-    if tool == Tool::Tesseract {
-        if let Some(("TESSDATA_PREFIX", dir)) = tools::bundled_env(&bin) {
-            normalized_args = append_tessdata_dir(&normalized_args, &dir);
-        }
-    }
+    let (bin, normalized_args) = engine_args(tool, args)?;
     let mut cmd = command(&bin);
     cmd.args(&normalized_args).stdin(Stdio::null()).stderr(Stdio::piped());
     cmd.stdout(if progress_secs.is_some() { Stdio::piped() } else { Stdio::null() });
@@ -1098,11 +1149,39 @@ pub fn unique_path(p: &Path) -> PathBuf {
 
 /// `p`, then `stem 2.ext`, `stem 3.ext`...
 fn candidates(p: &Path) -> impl Iterator<Item = PathBuf> + '_ {
-    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let stem = stem_of(p);
-    let rest = name[stem.len()..].to_string();
     let parent = p.parent().unwrap_or(Path::new(".")).to_path_buf();
-    std::iter::once(p.to_path_buf()).chain((2..).map(move |n| parent.join(format!("{stem} {n}{rest}"))))
+    let (stem, rest) = split_name(p);
+    std::iter::once(p.to_path_buf()).chain((2..).map(move |n| {
+        let mut name = stem.clone();
+        name.push(format!(" {n}"));
+        name.push(&rest);
+        parent.join(name)
+    }))
+}
+
+/// Splits a file name where the counter goes: `a.tar.gz` -> (`a`, `.tar.gz`).
+///
+/// Names are not guaranteed to be UTF-8 (a Latin-1 name copied off an old disk, an archive
+/// entry), and `stem_of` answers `"file"` for those. Splitting on the byte offset of that
+/// fallback would slice a lossy string mid-character (a panic) or mangle the name, so a name
+/// that is not valid text is split losslessly at its extension instead, keeping every byte.
+fn split_name(p: &Path) -> (OsString, OsString) {
+    let Some(name) = p.file_name() else {
+        return (OsString::from("file"), OsString::new());
+    };
+    if let Some(text) = name.to_str() {
+        let stem = stem_of(p);
+        if let Some(rest) = text.strip_prefix(stem.as_str()) {
+            return (OsString::from(stem), OsString::from(rest));
+        }
+    }
+    let stem = p.file_stem().unwrap_or(name).to_os_string();
+    let mut rest = OsString::new();
+    if let Some(ext) = p.extension() {
+        rest.push(".");
+        rest.push(ext);
+    }
+    (stem, rest)
 }
 
 /// A name is taken by anything at all, including a dangling symlink.
@@ -1154,7 +1233,28 @@ pub fn move_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
         Ok(()) => fs::remove_file(src),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
         Err(_) if taken(dst) => Err(std::io::ErrorKind::AlreadyExists.into()),
-        Err(_) => fs::rename(src, dst),
+        Err(_) => {
+            // No hard links on this filesystem (FAT, exFAT, some network shares). `rename`
+            // replaces an existing destination on Unix, so claiming the name with `create_new`
+            // first is what keeps another program's file from being overwritten. The bytes are
+            // copied into the claimed name; a failed copy removes it again.
+            let mut out = match fs::OpenOptions::new().write(true).create_new(true).open(dst) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+                Err(e) => return Err(e),
+            };
+            let copied = (|| -> std::io::Result<()> {
+                let mut input = fs::File::open(src)?;
+                std::io::copy(&mut input, &mut out)?;
+                out.sync_all()
+            })();
+            drop(out);
+            if let Err(e) = copied {
+                let _ = fs::remove_file(dst);
+                return Err(e);
+            }
+            fs::remove_file(src)
+        }
     }
 }
 
@@ -1286,6 +1386,29 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A legacy name that is not UTF-8 must not panic the commit (it used to slice the lossy
+    /// text mid-character) and must keep every byte of the name.
+    #[test]
+    #[cfg(unix)]
+    fn commit_new_survives_a_non_utf8_name() {
+        use std::os::unix::ffi::OsStringExt;
+        let d = scratch("nonutf8");
+        // Two ASCII bytes then a raw 0xFF: the lossy replacement char covers bytes 2..5, so an
+        // offset-based split of the lossy text lands inside it.
+        let name = OsString::from_vec(vec![b'a', b'b', 0xFF, b'.', b'j', b'p', b'g']);
+        fs::write(d.join("stage"), b"x").unwrap();
+        let out = commit_new(&d.join("stage"), &d.join(&name)).expect("commit must not panic");
+        assert_eq!(out.file_name(), Some(name.as_os_str()), "the name is preserved byte for byte");
+        assert_eq!(fs::read(&out).unwrap(), b"x");
+
+        // A second commit of the same target gets a numbered sibling that is still valid bytes.
+        fs::write(d.join("stage2"), b"y").unwrap();
+        let second = commit_new(&d.join("stage2"), &d.join(&name)).unwrap();
+        assert_ne!(second, out);
+        assert!(second.file_name().is_some_and(|n| n.to_string_lossy().contains('2')));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn unique_names() {
         let d = scratch("unique");
@@ -1378,6 +1501,15 @@ mod tests {
 
     /// End to end without engines: subtitle conversion is built in.
     #[test]
+    fn an_empty_folder_is_an_error_not_a_silent_success() {
+        let d = scratch("empty-dir");
+        let r = run(&Op::Convert { to: "jpg".into(), quality: None }, std::slice::from_ref(&d), |_| {});
+        assert_eq!(r.len(), 1);
+        assert!(r[0].as_ref().unwrap_err().to_string().contains("no files found"), "got {:?}", r);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn subtitle_job_writes_beside_original_and_cleans_up() {
         let d = scratch("sub");
         let src = d.join("talk.srt");
@@ -1399,6 +1531,20 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         assert!(events.first().unwrap().starts_with("Start") && events.last().unwrap().starts_with("Done"));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_file_without_cues_fails_instead_of_writing_an_empty_subtitle() {
+        let d = scratch("sub-empty");
+        let src = d.join("notes.srt");
+        fs::write(&src, "this is not a subtitle\n").unwrap();
+        let r = run(&Op::Convert { to: "vtt".into(), quality: None }, std::slice::from_ref(&src), |_| {});
+        assert!(r[0].is_err(), "a text file renamed to .srt must not become an empty subtitle");
+        assert!(r[0].as_ref().unwrap_err().to_string().contains("no subtitle cues"));
+        assert!(!d.join("notes.vtt").exists());
+        let leftovers = fs::read_dir(&d).unwrap().flatten().count();
+        assert_eq!(leftovers, 1, "only the source remains");
         fs::remove_dir_all(&d).unwrap();
     }
 

@@ -162,6 +162,7 @@ export const dragIcon = () => invoke<string>('drag_icon');
 export const reveal = (path: string) => invoke<void>('reveal', { path });
 export const openOutputFolder = (path: string) => invoke<void>('open_output_folder', { path });
 export const pauseJob = (job: number) => invoke<void>('pause_job', { job });
+export const retryJob = (job: number) => invoke<number>('retry_job', { job });
 export const resumeJob = (job: number) => invoke<void>('resume_job', { job });
 export const cancelJob = (job: number) => invoke<void>('cancel_job', { job });
 export const cancelAllJobs = () => invoke<void>('cancel_all_jobs');

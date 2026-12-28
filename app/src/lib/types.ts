@@ -115,9 +115,9 @@ export interface Settings {
 
 /** One file of one job, as emitted by the runner. */
 export type JobEvent =
-  | { type: 'start'; job: number; index: number; total: number; file: string; title: string }
+  | { type: 'start'; job: number; index: number; total: number; file: string; title: string; bytes?: number }
   | { type: 'progress'; job: number; index: number; fraction: number }
-  | { type: 'done'; job: number; index: number; output: string }
+  | { type: 'done'; job: number; index: number; output: string; bytes?: number }
   | { type: 'failed'; job: number; index: number; error: string }
   | { type: 'paused'; job: number }
   | { type: 'resumed'; job: number }

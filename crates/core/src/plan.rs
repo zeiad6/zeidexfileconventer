@@ -111,6 +111,14 @@ pub enum Step {
         jpegs: Vec<PathBuf>,
         dst: PathBuf,
     },
+    /// Recognise a document page by page; see [`crate::ocr`]. Kept as one step because the
+    /// page count is only known at run time and every page has to fail on its own.
+    OcrDocument {
+        src: PathBuf,
+        out: PathBuf,
+        work: PathBuf,
+        cfg: crate::ocr::Config,
+    },
     /// Extract MP4 video from a Motion Photo or Live Photo
     ExtractMotion {
         src: PathBuf,
@@ -286,7 +294,8 @@ pub fn plan(op: &Op, inputs: &[PathBuf], ctx: &Ctx, tmp: &Path) -> Result<Plan> 
             let to = av_out_ext(&from, cat);
             let out = tmp.join(format!("resized.{to}"));
             let mut a = ffmpeg_in(src);
-            a.extend(args!["-vf", format!("scale=-2:'min({height},ih)'"), "-c:a", "copy"]);
+            a.extend(args!["-vf", format!("scale=-2:'min({height},ih)'")]);
+            a.extend(strs(audio_for(&from, to)));
             a.extend(strs(video_codec(to)));
             a.push(out.clone().into());
             s.push(ffmpeg(a, ctx));
@@ -443,7 +452,8 @@ pub fn plan(op: &Op, inputs: &[PathBuf], ctx: &Ctx, tmp: &Path) -> Result<Plan> 
             let mut a = ffmpeg_in(src);
             a.extend(args!["-vf", filter]);
             a.extend(strs(video_codec(to)));
-            a.extend(args!["-c:a", "copy", &out]);
+            a.extend(strs(audio_for(&from, to)));
+            a.extend(args![&out]);
             s.push(ffmpeg(a, ctx));
             (out, named(&stem, "cropped", to))
         }
@@ -476,7 +486,8 @@ pub fn plan(op: &Op, inputs: &[PathBuf], ctx: &Ctx, tmp: &Path) -> Result<Plan> 
                 let mut a = ffmpeg_in(src);
                 a.extend(args!["-vf", filter]);
                 a.extend(strs(video_codec(to)));
-                a.extend(args!["-c:a", "copy", &out]);
+                a.extend(strs(audio_for(&from, to)));
+                a.extend(args![&out]);
                 s.push(ffmpeg(a, ctx));
                 (out, named(&stem, "rotated", to))
             }
@@ -589,42 +600,39 @@ pub fn plan(op: &Op, inputs: &[PathBuf], ctx: &Ctx, tmp: &Path) -> Result<Plan> 
             }
             (out, "collage.jpg".into())
         }
-        Op::Ocr { to, lang } => {
+        Op::Ocr { to, lang, pages, dpi, text_layer, rotation } => {
+            let is_pdf = matches!(cat, Some(Category::Pdf));
             let input = match cat {
-                Some(Category::Pdf) => {
-                    let tif = tmp.join("pages.tif");
-                    s.push(run(
-                        Tool::Ghostscript,
-                        args![
-                            "-dSAFER",
-                            "-dBATCH",
-                            "-dNOPAUSE",
-                            "-dQUIET",
-                            "-r300",
-                            "-sDEVICE=tiffgray",
-                            "-sCompression=lzw",
-                            prefixed("-sOutputFile=", &tif),
-                            src
-                        ],
-                    ));
-                    tif
+                Some(Category::Pdf) => src.clone(),
+                Some(Category::Image)
+                    if ["png", "jpg", "jpeg", "tiff", "tif", "bmp"].contains(&from.as_str()) =>
+                {
+                    src.clone()
                 }
-                Some(Category::Image) if ["png", "jpg", "tiff", "bmp"].contains(&from.as_str()) => src.clone(),
                 Some(Category::Image) => {
                     let png = tmp.join("ocr-in.png");
-                    let input = image_src(src, &from, tmp, &mut s);
-                    s.push(run(Tool::Vips, args!["copy", &input, &png]));
+                    let decoded = image_src(src, &from, tmp, &mut s);
+                    s.push(run(Tool::Vips, args!["copy", &decoded, &png]));
                     png
                 }
                 _ => return Err(unsupported("OCR", &from)),
             };
-            let base = tmp.join("ocr");
-            let mut a = args![&input, &base, "-l", lang];
-            if to == "pdf" {
-                a.push("pdf".into());
-            }
-            s.push(run(Tool::Tesseract, a));
-            (tmp.join(format!("ocr.{to}")), named(&stem, "ocr", to))
+            let out = tmp.join(format!("ocr.{to}"));
+            s.push(Step::OcrDocument {
+                src: input,
+                out: out.clone(),
+                work: tmp.join("ocr-work"),
+                cfg: crate::ocr::Config {
+                    lang: lang.clone(),
+                    to: to.clone(),
+                    dpi: *dpi,
+                    range: *pages,
+                    text_layer: *text_layer,
+                    rotation: *rotation,
+                    is_pdf,
+                },
+            });
+            (out, named(&stem, "ocr", to))
         }
         Op::Trim { start, end, silence } if av => {
             let to = av_out_ext(&from, cat);
@@ -903,7 +911,8 @@ pub fn plan(op: &Op, inputs: &[PathBuf], ctx: &Ctx, tmp: &Path) -> Result<Plan> 
             let mut a = ffmpeg_in(&input);
             a.extend(args!["-i", image, "-filter_complex", graph, "-map", "[v]"]);
             if video {
-                a.extend(args!["-map", "0:a?", "-c:a", "copy"]);
+                a.extend(args!["-map", "0:a?"]);
+                a.extend(strs(audio_for(&from, to)));
                 a.extend(strs(video_codec(to)));
             } else {
                 a.extend(args!["-frames:v", "1", "-q:v", "2"]);
@@ -943,7 +952,8 @@ pub fn plan(op: &Op, inputs: &[PathBuf], ctx: &Ctx, tmp: &Path) -> Result<Plan> 
                 let local = format!("subs.{sext}");
                 s.push(Step::Copy { src: subs.clone(), dst: tmp.join(&local) });
                 let mut a = ffmpeg_in(video);
-                a.extend(args!["-vf", format!("subtitles={local}"), "-c:a", "copy"]);
+                a.extend(args!["-vf", format!("subtitles={local}")]);
+                a.extend(strs(audio_for(&vext, to)));
                 a.extend(strs(video_codec(to)));
                 a.push(out.clone().into());
                 s.push(Step::Run {
@@ -1017,7 +1027,8 @@ pub fn plan(op: &Op, inputs: &[PathBuf], ctx: &Ctx, tmp: &Path) -> Result<Plan> 
             let to = av_out_ext(&from, cat);
             let out = tmp.join(format!("stable.{to}"));
             let mut a = ffmpeg_in(src);
-            a.extend(args!["-vf", "deshake", "-c:a", "copy"]);
+            a.extend(args!["-vf", "deshake"]);
+            a.extend(strs(audio_for(&from, to)));
             a.extend(strs(video_codec(to)));
             a.push(out.clone().into());
             s.push(ffmpeg(a, ctx));
@@ -1291,6 +1302,8 @@ fn social_canvas(ratio: (u32, u32)) -> (u32, u32) {
 /// Clips longer than this are refused by `reverse` (FFmpeg buffers the whole clip).
 const REVERSE_MAX_SECS: f64 = 120.0;
 const ICON_SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
+/// The four sizes Windows itself asks for; a distinct resize per entry.
+const ICO_SIZES: [u32; 4] = [16, 32, 48, 256];
 /// Slideshow frames never exceed this on their long side.
 const SLIDESHOW_MAX: u32 = 1920;
 
@@ -1459,7 +1472,8 @@ fn visual_filter(
     let mut a = ffmpeg_in(&input);
     a.extend(args!["-filter_complex", graph, "-map", "[v]"]);
     if video {
-        a.extend(args!["-map", "0:a?", "-c:a", "copy"]);
+        a.extend(args!["-map", "0:a?"]);
+        a.extend(strs(audio_for(from, to)));
         a.extend(strs(video_codec(to)));
     } else {
         a.extend(args!["-frames:v", "1", "-q:v", "2"]);
@@ -1829,6 +1843,17 @@ fn audio_codec(ext: &str) -> &'static [&'static str] {
     }
 }
 
+/// Audio flags for a video re-encode. Copying is right only when the container stays the same:
+/// an `.mkv` carrying DTS/TrueHD/Vorbis into an `.mp4` is rejected by FFmpeg ("could not find
+/// tag for codec"), which used to fail the whole job after the drop.
+fn audio_for(from: &str, to: &str) -> &'static [&'static str] {
+    if from == to {
+        &["-c:a", "copy"]
+    } else {
+        audio_codec(to)
+    }
+}
+
 fn container_flags(ext: &str) -> &'static [&'static str] {
     match ext {
         "mp4" | "mov" | "m4a" => &["-movflags", "+faststart"],
@@ -2038,9 +2063,12 @@ fn compress(
                         "medium",
                         "-b:v",
                         &vb,
-                        "-pass",
+                        // Scope the pass flags to video: newer FFmpeg also applies a global
+                        // `-pass 2` to audio encoders, which then fail looking for a pass-1
+                        // log for the audio stream that pass 1 skipped with `-an`.
+                        "-pass:v",
                         "1",
-                        "-passlogfile",
+                        "-passlogfile:v",
                         &log,
                         "-an",
                         "-f",
@@ -2055,9 +2083,9 @@ fn compress(
                         "medium",
                         "-b:v",
                         &vb,
-                        "-pass",
+                        "-pass:v",
                         "2",
-                        "-passlogfile",
+                        "-passlogfile:v",
                         &log,
                         "-pix_fmt",
                         "yuv420p"
@@ -2238,6 +2266,16 @@ fn convert(
     s: &mut Vec<Step>,
 ) -> Result<PathBuf> {
     let cat = category_of_ext(from).ok_or_else(|| unsupported("Converting", from))?;
+    // LibreOffice registers a PDF importer for Writer, Impress and Draw, but none for Calc:
+    // `calc_pdf_import` does not exist in the filter registry (only `calc_pdf_addstream_import`,
+    // which embeds a PDF in a sheet). Say why instead of the generic "cannot convert" line.
+    if from == "pdf" && to == "xlsx" {
+        return Err(Error::Unsupported(
+            "LibreOffice cannot import a PDF into a spreadsheet; convert to .docx and copy the \
+             table, or to .txt for the text"
+                .into(),
+        ));
+    }
     if !crate::format::targets(src).contains(&to) {
         return Err(Error::Unsupported(format!("cannot convert .{from} to .{to}")));
     }
@@ -2282,24 +2320,40 @@ fn convert(
             out
         }
         Category::Image if to == "ico" => {
-            let png = tmp.join("to-ico.png");
-            if ctx.vips {
-                let input = image_src(src, from, tmp, s);
-                s.push(run(Tool::Vips, args!["copy", &input, &png]));
-            } else {
-                ffmpeg_still(src, &png, "png", None, None, s);
+            // One real resize per entry. Embedding the same full-size PNG four times made the
+            // directory claim 16/32/48/256 px while every entry held the source resolution, so
+            // readers that trust the directory drew a cropped or blank icon.
+            let (input, _) = ffmpeg_image_input(src, from, tmp, s, ctx.vips);
+            let mut pngs = Vec::new();
+            for size in ICO_SIZES {
+                let png = tmp.join(format!("ico{size}.png"));
+                s.push(run(
+                    Tool::Ffmpeg,
+                    args![
+                        "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-i", &input, "-vf",
+                        format!("scale={size}:{size}:force_original_aspect_ratio=decrease:flags=lanczos,format=rgba,pad={size}:{size}:(ow-iw)/2:(oh-ih)/2:color=black@0"),
+                        "-frames:v", "1", &png
+                    ],
+                ));
+                pngs.push((size, png));
             }
             let out = tmp.join("image.ico");
-            s.push(Step::Ico {
-                pngs: vec![(16, png.clone()), (32, png.clone()), (48, png.clone()), (256, png)],
-                dst: out.clone(),
-            });
+            s.push(Step::Ico { pngs, dst: out.clone() });
             out
         }
-        Category::Image if from == "livp" || to == "mp4" => {
+        Category::Image if from == "livp" && to == "mp4" => {
             let out = tmp.join("motion.mp4");
             s.push(Step::ExtractMotion { src: src.to_path_buf(), dst: out.clone() });
             out
+        }
+        // A .livp is a zip holding the still and the paired .mov. Until a member can be unpacked
+        // into the plan, say so instead of renaming an MP4 payload to the requested extension.
+        Category::Image if from == "livp" => {
+            return Err(Error::Unsupported(
+                ".livp is a Live Photo package: rename it to .zip and extract it, then convert the \
+                 still (HEIC/JPG) or the video (.mov) inside"
+                    .into(),
+            ))
         }
         Category::Image => {
             let out = tmp.join(format!("image.{to}"));
@@ -2353,7 +2407,6 @@ fn convert(
             }
             "docx" => soffice(src, "docx:MS Word 2007 XML", Some("writer_pdf_import"), tmp, s),
             "pptx" => soffice(src, "pptx", Some("impress_pdf_import"), tmp, s),
-            "xlsx" => soffice(src, "xlsx", Some("calc_pdf_import"), tmp, s),
             _ => calibre(src, to, tmp, s),
         },
         Category::Document => match to {
@@ -2620,6 +2673,17 @@ mod tests {
     }
 
     #[test]
+    fn images_convert_without_vips_using_ffmpeg() {
+        let ctx = Ctx { vips: false, ..Ctx::default() };
+        let p = plan_of("to:jpg", &[], &["/in/a.png"], ctx).unwrap();
+        assert_eq!(argv(&p)[0].0, Tool::Ffmpeg);
+        let ctx = Ctx { vips: false, ..Ctx::default() };
+        let p = plan_of("to:ico", &[], &["/in/a.png"], ctx).unwrap();
+        let tools: Vec<Tool> = argv(&p).into_iter().map(|x| x.0).collect();
+        assert!(tools.iter().all(|t| *t == Tool::Ffmpeg), "ico must not need libvips: {tools:?}");
+    }
+
+    #[test]
     fn document_routes() {
         let p = plan_of("to:pdf", &[], &["/in/r.docx"], Ctx::default()).unwrap();
         let a = argv(&p);
@@ -2634,11 +2698,10 @@ mod tests {
         let p = plan_of("to:epub", &[], &["/in/book.pdf"], Ctx::default()).unwrap();
         assert_eq!(argv(&p)[0].0, Tool::Calibre);
 
-        let p = plan_of("to:xlsx", &[], &["/in/sheet.pdf"], Ctx::default()).unwrap();
-        let a = argv(&p);
-        assert_eq!(a[0].0, Tool::LibreOffice);
-        assert!(a[0].1.contains("--infilter=calc_pdf_import") && a[0].1.contains("--convert-to xlsx"));
-        assert_eq!(p.output, PathBuf::from("/t/lo/sheet.xlsx"));
+        // LibreOffice has no Calc PDF importer; the planner must refuse instead of handing
+        // `--infilter=calc_pdf_import` (a filter that does not exist) to soffice.
+        let refused = plan_of("to:xlsx", &[], &["/in/sheet.pdf"], Ctx::default());
+        assert!(matches!(refused, Err(Error::Unsupported(ref m)) if m.contains("spreadsheet")));
 
         let p = plan_of("to:png", &[], &["/in/deck.pptx"], Ctx::default()).unwrap();
         let tools: Vec<Tool> = argv(&p).into_iter().map(|x| x.0).collect();
@@ -2768,7 +2831,8 @@ mod tests {
         let a = argv(&p);
         assert_eq!(a.len(), 2, "two-pass");
         // 10MB over 100s = 800 kbps * 0.95 = 760; audio gets 128 (clamped), video 632.
-        assert!(a[0].1.contains("-b:v 632k -pass 1") && a[1].1.contains("-b:a 128k"));
+        assert!(a[0].1.contains("-b:v 632k -pass:v 1") && a[1].1.contains("-pass:v 2"));
+        assert!(a[1].1.contains("-b:a 128k"));
         assert!(plan_of("compress", &[("target", "10KB")], &["/in/v.mp4"], media(100.0)).is_err());
 
         let p = plan_of("compress", &[("preset", "low")], &["/in/d.pdf"], Ctx::default()).unwrap();

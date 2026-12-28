@@ -13,9 +13,11 @@ import {
   openOutputFolder,
   pauseJob,
   resumeJob,
+  retryJob,
   reveal,
   safeListen,
 } from '../lib/api';
+import { formatBytes, formatElapsed } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import type { DiagnosticsReport, JobEvent } from '../lib/types';
 
@@ -23,7 +25,15 @@ interface Row {
   key: string;
   job: number;
   name: string;
+  /** The operation as the backend titled it (`→ WEBM`, `OCR`, `LocalDrop`). */
+  title: string;
   meta: string;
+  /** Input bytes, from the start event. */
+  bytes?: number;
+  /** Output bytes, from the done event; a directory sums its files. */
+  outputBytes?: number;
+  startedAt?: number;
+  elapsedMs?: number;
   fraction: number;
   state: 'run' | 'paused' | 'done' | 'failed';
   output?: string;
@@ -36,7 +46,10 @@ interface Row {
   sent?: { device: string; files: number; declined: boolean };
 }
 
-type Action = { type: 'event'; event: JobEvent } | { type: 'clear' };
+type Action =
+  | { type: 'event'; event: JobEvent }
+  | { type: 'dismiss'; key: string }
+  | { type: 'clear' };
 
 function upsert(rows: Row[], key: string, patch: (row: Row) => Row, seed: Row): Row[] {
   const at = rows.findIndex((r) => r.key === key);
@@ -46,7 +59,9 @@ function upsert(rows: Row[], key: string, patch: (row: Row) => Row, seed: Row): 
 
 function reduce(rows: Row[], action: Action): Row[] {
   if (action.type === 'clear') return [];
+  if (action.type === 'dismiss') return rows.filter((r) => r.key !== action.key);
   const e = action.event;
+  const now = Date.now();
   if (e.type === 'paused') {
     return rows.map((r) => (r.job === e.job && r.state === 'run' ? { ...r, state: 'paused' } : r));
   }
@@ -60,7 +75,7 @@ function reduce(rows: Row[], action: Action): Row[] {
         : r,
     );
   }
-  const base: Row = { key: '', job: e.job, name: '', meta: '', fraction: 0, state: 'run' };
+  const base: Row = { key: '', job: e.job, name: '', title: '', meta: '', fraction: 0, state: 'run' };
   if (e.type === 'text') {
     const key = `${e.job}:${e.title}`;
     return upsert(rows, key, (r) => ({ ...r, state: 'done', text: e.text }), {
@@ -81,11 +96,12 @@ function reduce(rows: Row[], action: Action): Row[] {
   }
   const key = `${e.job}:${e.index ?? 0}`;
   if (e.type === 'start') {
+    const started = { title: e.title, bytes: e.bytes, startedAt: now, elapsedMs: undefined, outputBytes: undefined };
     return upsert(
       rows,
       key,
-      (r) => ({ ...r, name: e.file, meta: `${e.title} · ${e.index + 1}/${e.total}` }),
-      { ...base, key, name: e.file, meta: `${e.title} · ${e.index + 1}/${e.total}` },
+      (r) => ({ ...r, ...started, name: e.file, meta: `${e.title} · ${e.index + 1}/${e.total}` }),
+      { ...base, ...started, key, name: e.file, meta: `${e.title} · ${e.index + 1}/${e.total}` },
     );
   }
   if (e.type === 'progress') {
@@ -93,22 +109,35 @@ function reduce(rows: Row[], action: Action): Row[] {
     return upsert(rows, key, (r) => ({ ...r, fraction: e.fraction, qr: undefined }), { ...base, key, fraction: e.fraction });
   }
   if (e.type === 'done') {
-    return upsert(rows, key, (r) => ({ ...r, state: 'done', fraction: 1, output: e.output, meta: `→ ${e.output.split(/[\\/]/).pop()}` }), {
+    const outName = `→ ${e.output.split(/[\\/]/).pop()}`;
+    const finish = (r: Row): Row => ({
+      ...r,
+      state: 'done',
+      fraction: 1,
+      output: e.output,
+      outputBytes: e.bytes,
+      elapsedMs: r.startedAt ? now - r.startedAt : r.elapsedMs,
+      meta: outName,
+    });
+    return upsert(rows, key, finish, {
       ...base,
       key,
       state: 'done',
       fraction: 1,
       output: e.output,
-      meta: `→ ${e.output.split(/[\\/]/).pop()}`,
+      outputBytes: e.bytes,
+      meta: outName,
     });
   }
-  return upsert(rows, key, (r) => ({ ...r, state: 'failed', fraction: 1, error: e.error, qr: undefined }), {
-    ...base,
-    key,
+  const failed = (r: Row): Row => ({
+    ...r,
     state: 'failed',
     fraction: 1,
     error: e.error,
+    qr: undefined,
+    elapsedMs: r.startedAt ? now - r.startedAt : r.elapsedMs,
   });
+  return upsert(rows, key, failed, { ...base, key, state: 'failed', fraction: 1, error: e.error });
 }
 
 export function Jobs() {
@@ -117,6 +146,8 @@ export function Jobs() {
   const [reportOpen, setReportOpen] = useState(false);
   const [reportLoading, setReportLoading] = useState(false);
   const [report, setReport] = useState<DiagnosticsReport | null>(null);
+  /** A command that failed on its own (retry refused), kept apart from job rows. */
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => safeListen<JobEvent>('job', (event) => dispatch({ type: 'event', event })), []);
 
@@ -141,7 +172,7 @@ export function Jobs() {
           <button
             type="button"
             id="viewJobsReportBtn"
-            className={failedJobs.length ? 'border-bad/60 bad' : undefined}
+            className={failedJobs.length ? 'border-destructive/60 bad' : undefined}
             onClick={async () => {
               setReportOpen(true);
               try {
@@ -159,11 +190,17 @@ export function Jobs() {
           </button>
         </div>
       </h1>
+      {actionError && (
+        <div className="mb-2 rounded-md border border-destructive/40 bg-destructive/10 px-2 py-1.5 text-xs text-destructive" role="alert">
+          {actionError}
+        </div>
+      )}
+      {rows.length === 0 && <p className="m-0 py-6 text-center text-xs text-muted-foreground">{t('noJobs')}</p>}
       <div id="list" aria-live="polite">
         {[...rows].reverse().map((row) => (
           <div
             key={row.key}
-            className={`job border-t border-line py-2 ${row.state === 'done' ? 'done' : ''}${row.state === 'failed' ? 'failed' : ''}`}
+            className={`job border-t border-border py-2 ${row.state === 'done' ? 'done' : ''}${row.state === 'failed' ? 'failed' : ''}`}
           >
             {/* File names are mostly Latin: dir="auto" keeps "3 · 48.2 MB" from reversing under RTL. */}
             {row.name && (
@@ -171,8 +208,24 @@ export function Jobs() {
                 {row.name}
               </div>
             )}
-            {row.meta && <div className="meta text-xs text-muted">{row.meta}</div>}
-            <div className="bar my-1.5 h-1.5 overflow-hidden rounded-sm bg-line">
+            {row.meta && (
+              <div className="meta text-xs text-muted-foreground" dir="auto">
+                {row.meta}
+              </div>
+            )}
+            {(row.bytes || row.outputBytes || row.elapsedMs) && (
+              <div className="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 text-xs text-muted-foreground" dir="ltr">
+                {row.bytes ? <span>{formatBytes(row.bytes)}</span> : null}
+                {row.outputBytes ? (
+                  <span>
+                    → {formatBytes(row.outputBytes)}
+                    {row.bytes && row.outputBytes ? ` (${Math.round((row.outputBytes / row.bytes) * 100)}%)` : ''}
+                  </span>
+                ) : null}
+                {row.elapsedMs !== undefined ? <span>{formatElapsed(row.elapsedMs)}</span> : null}
+              </div>
+            )}
+            <div className="bar my-1.5 h-1.5 overflow-hidden rounded-sm bg-border">
               <i
                 className="block h-full transition-[width] duration-200"
                 style={{
@@ -196,7 +249,7 @@ export function Jobs() {
                 <button type="button" onClick={() => void cancelJob(row.job)}>
                   {t('cancel')}
                 </button>
-                {row.state === 'paused' && <span className="self-center text-xs text-muted">{t('paused')}</span>}
+                {row.state === 'paused' && <span className="self-center text-xs text-muted-foreground">{t('paused')}</span>}
               </div>
             )}
             {row.state === 'done' && row.output && (
@@ -206,6 +259,27 @@ export function Jobs() {
                 </button>
                 <button type="button" onClick={() => void openOutputFolder(row.output!)}>
                   {t('openOutputFolder')}
+                </button>
+                <button type="button" onClick={() => dispatch({ type: 'dismiss', key: row.key })}>
+                  {t('dismissJob')}
+                </button>
+              </div>
+            )}
+            {row.state === 'failed' && !row.pair && (
+              <div className="mt-1 flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    // The retry is a new job with new events; drop the failed row once it starts.
+                    void retryJob(row.job)
+                      .then(() => dispatch({ type: 'dismiss', key: row.key }))
+                      .catch((err: unknown) => setActionError(err instanceof Error ? err.message : String(err)));
+                  }}
+                >
+                  {t('retryJob')}
+                </button>
+                <button type="button" onClick={() => dispatch({ type: 'dismiss', key: row.key })}>
+                  {t('dismissJob')}
                 </button>
               </div>
             )}
@@ -219,7 +293,7 @@ export function Jobs() {
                   height={200}
                   className="rounded-md bg-white p-1"
                 />
-                <figcaption className="text-center text-xs text-muted">
+                <figcaption className="text-center text-xs text-muted-foreground">
                   {t('scanToReceive')} <bdi dir="ltr">{row.address}</bdi>
                 </figcaption>
               </figure>
@@ -236,9 +310,23 @@ export function Jobs() {
                   .replace('{device}', row.sent.device)}
               </div>
             )}
-            {row.error && <div className="text-xs break-words text-bad">{row.error}</div>}
+            {row.error && (
+              <>
+                <div className="text-xs break-words text-destructive" dir="auto">
+                  {row.error}
+                </div>
+                <details className="mt-0.5 text-xs text-muted-foreground">
+                  <summary className="cursor-pointer select-none">{t('technicalDetails')}</summary>
+                  <pre className="m-0 mt-1 overflow-auto rounded-sm bg-background p-1.5 text-[11px]" dir="ltr">
+                    {`job #${row.job}${row.title ? ` · ${row.title}` : ''}${
+                      row.bytes ? ` · in ${formatBytes(row.bytes)}` : ''
+                    }${row.elapsedMs !== undefined ? ` · ${formatElapsed(row.elapsedMs)}` : ''}`}
+                  </pre>
+                </details>
+              </>
+            )}
             {row.text && (
-              <pre className="max-h-[220px] overflow-auto rounded-md bg-bg p-2 text-xs whitespace-pre-wrap">
+              <pre className="max-h-[220px] overflow-auto rounded-md bg-background p-2 text-xs whitespace-pre-wrap">
                 {row.text}
               </pre>
             )}

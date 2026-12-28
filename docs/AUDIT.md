@@ -91,8 +91,8 @@ not just the READMEs. Findings are grouped by severity; each one names the fix t
   (`arcPath`) rather than utility-class material — a deliberate split, not an unfinished port.
   Framer Motion animates the ring swap and the sub-ring, which is what makes the wheel read as
   one wheel morphing instead of a redraw.
-- **The UI contract is tested, not eyeballed**: `app/test` runs 48 Vitest specs (159 assertions)
-  in jsdom against a fake `window.__TAURI__`, covering the same ground as the previous 73
+- **The UI contract is tested, not eyeballed**: `app/test` runs Vitest specs (68 tests across 6
+  files in the round 3 run) in jsdom against a fake `window.__TAURI__`, covering the same ground as the previous 73
   plain-`node` assertions — ring segment counts per mode, dwell-opened sub-rings, mode keys,
   keyboard/click paths, hub cancel, preview-pixel → source-pixel editor maths, crop aspect,
   organizer/join ordering, pending-frame cancellation, settings validation, recipes, watch
@@ -127,7 +127,45 @@ Not done, on purpose:
 - **mDNS discovery for LocalDrop**: the QR code already carries the address, and the key has to
   travel in it anyway, so discovery would add a broadcast without removing a step.
 
-## 7. Known gaps
+## 7. Upgrade round 3 (update integrity, CI, hardening and UI)
+
+| # | Finding | Fix |
+|---|---|---|
+| U1 | **The update manifest was trusted too loosely.** The Rust parser accepted unknown/legacy shapes, arbitrary JSON nesting, duplicate keys, non-HTTPS URLs and short digests, and the CLI printed any `signature` string as if it had been verified — presenting a SHA-256 digest as a publisher signature. | `crates/core/src/update.rs` now enforces strict schema v1: allowlisted keys only, an RFC 8259 JSON parser (rejects duplicate keys, invalid surrogates, depth > 32 and node/size bombs), HTTPS URLs without userinfo, ports, whitespace or control characters, unique package ids, 64-hex digests and paired `signing_key_id` + 128-hex `signature`. Legacy object-shaped `packages` are rejected. |
+| U2 | **No real desktop authenticity check existed.** | Added a std-only RFC 8032 Ed25519 verifier (`crates/core/src/ed25519.rs`) and a canonical signing payload (`zeidex-update-package-v1` over fixed-order package JSON). `verify_signature` checks manifests against `RELEASE_SIGNING_KEYS`, which stays intentionally empty until a real offline release public key exists; entries are honestly reported as `checksum-only (no publisher signature)`. The CLI `update` lists packages with that status, and `update --verify <file> [--id <id>] [--manifest <path>]` checks SHA-256 and signature, failing on digest mismatch, unknown key or invalid signature without pretending a checksum proves who built the file. No fake keys or signatures were added. |
+| U3 | **Root CI silently skipped Android** because it assumed the submodule was private and needed a PAT. | `.github/workflows/build.yml` checks out the public `android` submodule recursively, validates the Gradle wrapper, sets up JDK 17 and Android SDK 35, runs `:app:testDebugUnitTest :app:lintDebug :app:assembleDebug` through `./gradlew`, verifies the built APK's `versionName`/`versionCode` against `gradle.properties` with `aapt2`, and uploads the debug APK + lint report on pull requests. Actions throughout the workflow were moved to current majors. |
+| U4 | **Android CI failed in `android-actions/setup-android@v3`** (`Failed to find package 'tools'`), and release builds did not verify the AAB signer. | `android.yml` and `release.yml` use current action majors and `setup-android@v4` with explicit `platform-tools platforms;android-35 build-tools;35.0.0` packages. The release workflow validates tag and version format, checks both the APK and AAB signing certificates against `OFFICIAL_CERT_SHA256`, passes dispatch inputs through env instead of shell interpolation, and always removes the keystore from the runner. |
+| U5 | **Android's updater accepted manifests too permissively and did not pin a single signer consistently.** | `UpdateChecker.kt` requires `manifest_version == 1` and a `packages` array, the Android row id `com.zeidex.convert`/`platform == android`, the existing `OFFICIAL_CERT_SHA256` pin (and rejects a manifest `signing_cert_sha256` that differs), safe version strings, positive version codes, HTTPS URLs, 64-hex digests and paired signature fields, with strict optional-field types. Manifest reads are bounded at 512 KiB with `Content-Length` + UTF-8 validation and connections closed in `finally`. APK verification rejects multiple signers and requires the APK certificate to match **both** the compiled official pin and the installed app certificate; missing pins fail closed. `UpdateCheckerTest.kt` holds 35 tests. |
+| U6 | **The manifest carried unbacked signature fields for Android** (`signing_key_id` plus the certificate fingerprint copied into `signature`). | Removed those fields (keeping the real certificate pin and APK digest) and kept `packaging/updates/manifest.json` and `android/updates/manifest.json` byte-for-byte identical. Android tests assert the shipped manifest matches the build version and schema. |
+| U7 | **The desktop on-demand engine manager trusted its download spec and extracted directly over the live target.** An interrupted extraction could leave a half-installed engine, parallel installs collided on one staging name, and archives/models had no declared-size check. | `engine_manager.rs` validates HTTPS + 64-hex digests before downloading, runs curl with `--proto =https --tlsv1.2`, bounded retries and connect timeout, rejects files whose byte size differs from the declared size before hashing, stages extraction into a unique per-attempt directory and renames into place only after success, validates the whisper model entry and filename, and adds unit tests for the validation helpers. |
+| U8 | **Desktop UI contrast and accessibility issues.** White text on the orange accent failed contrast, accent/muted/success/error colors were faint on light/dark surfaces, the engine table could overflow narrow windows, and several controls had untranslated labels. | `app/src/styles.css` defines contrast-safe light/dark tokens (`--accent-text`, `--accent-ink`, `--on-ok`, `--ok`, `--bad`, `--muted`), focus-visible rings, hover states, modal/form/text-area styling, `.table-wrap` around the Home engine table, `.favorites-box`, reduced-motion handling and explicit `data-theme` palettes. UI strings moved into `i18n.tsx` (language switch, wheel/shelf aria labels, time slider, OS/profile labels, USDT label, Cancelled state), the Jobs progress bar exposes `role="progressbar"`, modal close buttons autofocus, and the error report uses translated field labels. Frontend tests pass under Node 26 after adding an in-memory `localStorage` polyfill to `app/test/setup.ts`. |
+| U9 | **Android UI hardcoded path labels/language strings and used stock/follow-system Material colors.** | Settings, Home, Tools and FileCard now use string resources for paths, notifications, choosers, toasts and content descriptions (Arabic + English), the update card distinguishes "signed with the official certificate" from "SHA-256 and signing certificate verified after download", and the theme defaults to `dynamicColor = false` with cohesive warm light/dark palettes (containers, on-colors, outlines) so brand colors stay readable on every device. |
+| U10 | **Tool discovery lost useful fallbacks** for ExifTool naming/case, package-manager shims, non-executable scripts on Unix and non-`ggml-` model files. | `crates/core/src/tools.rs` accepts `exiftool.bat`, `ExifTool/` directories and WinGet/Scoop/Chocolatey shim paths on Windows, requires the executable bit on Unix, and restricts the default whisper model to `ggml-*.bin` while keeping main's relocation/probe logic. |
+
+Verification for rounds 3-4 on the development host (Windows, no MSVC; a stand-in C
+toolchain from the public llvm-mingw release was used where a crate compiles C):
+
+- Root workspace: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (102 core unit tests at the time, 107 after round 5; bundle/extract-safety/offline integration tests).
+- Frontend: `npx tsc --noEmit`, `npx vitest run` (6 files, 68 tests), `npm run build`.
+- Android (JDK 17, Android SDK platform 35 + build-tools 35.0.0):
+  `./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon --console=plain`
+  passed in 1m 23s — 72 unit tests pass (including all 35 `UpdateCheckerTest` cases), lint
+  completes with 0 errors (72 warnings, mostly dependency-update and pre-existing unused-resource
+  notices), and `app-debug.apk` (26,537,371 bytes) reports `com.zeidex.convert`
+  `versionName='1.3.0'` `versionCode='4'`.
+- `app/src/main/java/com/zeidex/convert/ui/theme/Theme.kt` keeps dynamic color off by default and
+  sets dark ink (`#381000`) on the brand orange in the light scheme — the stock white-on-orange
+  pairing was below WCAG AA for normal text.
+- LocalDrop (compiled with the llvm-mingw stand-in C toolchain):
+  `cargo fmt --manifest-path crates/localdrop/Cargo.toml --check`, `cargo clippy --manifest-path crates/localdrop/Cargo.toml --all-targets -- -D warnings` and
+  `cargo test --manifest-path crates/localdrop/Cargo.toml` all pass (8 tests).
+- Tauri: blocked in rounds 3-4 by missing MSVC import libs when linking host build scripts.
+  Round 5 resolved this with the llvm-mingw toolchain plus `RUSTFLAGS='-C linker=rust-lld'`;
+  `cargo check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (5 tests),
+  `cargo build` and app-crate `rustfmt --check` all pass (see R12 and §10).
+
+
+## 8. Known gaps
 
 - Windows code is cross-checked on the Linux host with `cargo check --target
   x86_64-pc-windows-msvc`. The Windows resource step (icon, manifest) needs the Windows SDK, so
@@ -163,11 +201,20 @@ Not done, on purpose:
   parity and reject placeholder digests. The downloader also walks every HTTPS source now: the
   manifest lists the site URL first and the release asset as `mirror_url`, and the site answered
   that path with HTML, so the mirror was the only working file but was never tried.
-- **Update channel, still open (needs hosting, not code):** `https://zeidexsoft.com/updates/manifest.json`
-  and `/downloads/<apk>` answer with the site's SPA HTML, and the fallback lives in a private
-  repository, so an anonymous device cannot read any manifest. Separately, the `v1.2.0` asset on
-  the Android repository is signed by `fb4994b5…`, while the client, both manifests and the
-  keystore use `d24bf9df…`; a device carrying the former cannot install the latter in place.
+- **Update channel, hosting still open (needs hosting, not code):**
+  `https://zeidexsoft.com/updates/manifest.json` and `/downloads/<apk>` still answer with the
+  site's SPA HTML. Both clients detect the non-JSON body and fall back to the public raw GitHub
+  manifest (`https://raw.githubusercontent.com/zeiad6/zeidexfileconventer/main/packaging/updates/manifest.json`),
+  so anonymous update checks work as long as `main` holds the registry — but the primary domain
+  still needs hosting that serves the JSON manifest and APK directly.
+- **Update authenticity, still open (needs a real release key):** desktop entries are reported
+  honestly as `checksum-only (no publisher signature)` because `RELEASE_SIGNING_KEYS` in
+  `crates/core/src/update.rs` is empty until an offline Ed25519 release key exists and manifests
+  are signed with it. Never commit a private key or invent a public key/signature. Android
+  requires the APK signer to match the compiled `OFFICIAL_CERT_SHA256` (`d24bf9df…`) **and** the
+  installed app. Earlier `v1.2.0` assets on the Android repository were signed by `fb4994b5…`;
+  a device carrying that build cannot update in place, and a 1.3.0 APK signed with the wrong key
+  will be rejected by the updater. Verify the signer of every release artifact before publishing;
   `android/RELEASING.md` records the upload and key-recovery steps.
 
 ## Packaging
@@ -237,3 +284,269 @@ The 0.3.2 packages were downloaded from the release and opened, not assumed:
   `.app`'s Resources), so a package that loses an engine, a notice or a screenshot fails before
   it can be uploaded.
 
+## 9. Round 4 (desktop UI modernization, icon system, local verification)
+
+This round continues the earlier rounds and closes the remaining desktop UI gaps found in
+the visual pass: emoji as icon substitutes, a topbar that grew to two lines on every window
+because the global-shortcut hint was never truncated, an unlabelled engine table, a Jobs
+window with no empty state, and non-ASCII control glyphs in several toolbars.
+
+### Findings (D1–D6) and fixes
+
+| ID | Finding | Fix |
+|---|---|---|
+| D1 | Emoji and dingbat glyphs in the UI (`❤️`, `ℹ️`, `🟢`, `🔴`, `🟡`, `✕`, `▶`, `◀`, `⏪`, `⏩`, `⟳`, `⧉`, `♪`, `⇄`, `…`, `🏦`, `⭐`, `🪙`, `💳`) — the assignment asks for an icon system, not emoji. | New `app/src/components/Icon.tsx`: one inline SVG component (`Icon name=... size=...`) with stroke paths for heart, info, check, x, plus, chevronUp, chevronDown, download, refresh, alert, folder, file, star, coin, card, globe, link, play, skipBack, skipForward, repeat, copy, music and swap. Replaced every icon-only emoji/symbol in Home (donate/about, engine status markers, model check/x), Modals (close, visit dev/site, donate, payment method icons), ErrorReportModal (close), Settings (favorites move/remove), Editor (clip/audio controls), ParamsForm (file-pick button) and Shelf (orb swap glyph). Status *labels* and copy strings keep their text (for example `statusInstalled: '✓ Installed'`, `→` arrows and `…` truncation) because tests and screen readers rely on them; the engine status cell itself now renders an SVG icon (check/alert/circle) instead of the old emoji. |
+| D2 | The topbar hint (global shortcuts, hook off, selection hint) could wrap to two lines and squeezed the donate/about buttons on narrow windows. | `#hook` is now `.hook-note`: it is truncated with an ellipsis and exposes the full text as a `title` tooltip; `.header-actions` and the donate/about buttons no longer wrap (`white-space: nowrap`). |
+| D3 | The drop zone was a bare strip; the selected-files card, choice grid and engine table had no visual hierarchy or labels. | The drop zone gained a `.drop-icon` badge (plus icon in a soft accent circle); the selection line, tab strip and choice grid got chip-like styling (`.grid button` min-height 44, radius 10, accent hover wash). The engine table gained a `<thead>` (Status / Engine / Location / Actions) and fixed column widths; status is a colored status icon plus the existing status text. |
+| D4 | The Jobs window had no empty state, and rows looked like plain list lines. | Rows are now cards (`.job` background, border, radius, shadow); a `#jobsEmpty` empty state with an icon and the new `noJobs` copy shows when there are no rows. The jobs list structure, row classes and the first button (Clear) are unchanged, so the existing contract tests still pass. |
+| D5 | Non-Latin file names in the shelf/watch lists could be visually reversed under RTL. | Shelf file names and watch directories now carry `dir="auto"`. |
+| D6 | Checkboxes in Settings looked like tiny native squares and favorites had raw `↑`/`↓`/`✕` glyphs. | Settings checkboxes get `accent-color: var(--accent)` and a 16 px hit target; favorite move/remove buttons now use the Icon component (`chevronUp`, `chevronDown`, `x`). |
+
+### Visual verification
+
+The host has no Tauri runtime, so the built `ui-dist` was served from a temporary static
+server with a Tauri IPC shim (`mock-tauri.js`) that answers the startup commands with
+representative data (engines, models, a pending file selection, settings, job events).
+Baseline screenshots were captured from the pre-change tree (HEAD `6605f02`, built from
+`git archive` into a temporary directory) and from the changed tree. Verified surfaces:
+Home (light, dark, EN, AR), Settings with the engine table, Watch folders, Shelf, Jobs
+(with sample job events), About and Donate modals. Screenshots were captured with the
+browser tool for: Home (light, dark, EN, AR), the pre-change baseline Home (light), the
+editor, the jobs window (sample jobs and the empty state), the wheel and the shelf.
+They are under `C:\Users\ace\.cache\opencode\browser-exports\`; the harness itself
+lives in `C:\Users\ace\AppData\Local\Temp\opencode\ui-harness\`.
+
+Notes from the pass:
+
+- Light and dark themes both render with readable text; the Arabic (RTL) view flips the
+  whole layout as before, and file names with Latin/Arabic mix keep natural order via
+  `dir="auto"`.
+- The engine table scrolls horizontally inside `.table-wrap` on narrow windows instead of
+  overflowing the stage.
+- The topbar now stays compact in EN/AR at the minimum window width; the full shortcut
+  text is available from the tooltip on `#hook`.
+
+### Updated test and build results (frontend)
+
+- `npx tsc --noEmit`: pass.
+- `npx vitest run`: 6 files, 68 tests, all pass (home 13, wheel 20, editor 16, jobs 6,
+  shelf 5, geometry 8).
+- `npm run build`: pass (Vite 7.3.8).
+
+### Local verification of LocalDrop (new)
+
+The host has no MSVC, but a stand-in C toolchain was assembled from the public
+`mstorsjo/llvm-mingw` release (`clang`/`ar`/`dlltool`) into
+`C:\Users\ace\AppData\Local\Temp\opencode\`. With `CC` and `AR` pointed at it,
+`crates/localdrop` compiled and ran:
+
+- `cargo fmt --manifest-path crates/localdrop/Cargo.toml --check`: pass.
+- `cargo clippy --manifest-path crates/localdrop/Cargo.toml --all-targets -- -D warnings`: pass.
+- `cargo test --manifest-path crates/localdrop/Cargo.toml`: 8 passed, 0 failed (file-name
+  escape check, link round trip, offers must add up, QR render, end-to-end send,
+  shared test vector, waiting/cancel, stranger ignored).
+
+### Tauri crate (closed in round 5)
+
+The block above was a host-toolchain problem, not a source error. Round 5 made the Tauri
+crate compile, lint, test and build on this Windows host with the public llvm-mingw
+toolchain; see R12 and the verification table in §10.
+
+## 10. Round 5 (FFmpeg 9 two-pass fix, Tauri verification, dependency security, edge cases)
+
+This round closes the remaining local verification gaps: real-engine regressions,
+dependency and license audits, measured performance, and the Tauri crate checks the host
+could not run earlier.
+
+### Findings R11–R16
+
+| ID | Finding | Fix |
+|---|---|---|
+| R11 | **Two-pass video compression failed on FFmpeg 9.** `tool compress --target 200KB clip.mp4` failed because bare `-pass 2` was applied to the AAC audio encoder, which then tried to read a nonexistent `pass-1.log`; only the video encoder should receive the pass flags. | `crates/core/src/plan.rs` now passes `-pass:v` and `-passlogfile:v` on both video passes, and `compress_strategies` asserts the stream-scoped flags. Real FFmpeg N-128718 passes `tool compress --target 200KB` in the smoke suite. |
+| R12 | **Tauri crate could not be checked/tested on a Windows host without MSVC, and unit-test binaries lacked the Common Controls v6 resource.** `embed-resource` links the manifest only into bin targets, so unit tests on Windows failed at startup once they could link. | `app/src-tauri/build.rs` adds `link_resource_into_tests()` emitting `cargo:rustc-link-arg` for `libresource.a`/`resource.lib`; `rdev` moved under `[target.'cfg(not(windows))'.dependencies]` (only non-Windows `hook.rs` uses it), removing the unused-dependency warning. With llvm-mingw clang/ar and `RUSTFLAGS='-C linker=rust-lld'`, `cargo check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (5 tests), `cargo build` and `rustfmt --check` all pass. |
+| R13 | **Cargo manifest hygiene.** The root workspace declared `license`, `repository` and `authors` in `[workspace.package]` but `core`/`cli` never referenced them (3 Cargo warnings), and `localdrop` had no license field. | `crates/core/Cargo.toml` and `crates/cli/Cargo.toml` inherit the fields via `.workspace = true`; `crates/localdrop/Cargo.toml` declares `license = "MIT"`. `cargo metadata --locked` reports 0 resolved packages without a license in all three workspaces, and root `cargo clippy` has no manifest warnings. |
+| R14 | **Frontend dev-tool vulnerabilities.** `npm audit` reported 3 known issues: `vitest` (critical, ≤4.1.10), `tinypool` (critical, prototype-pollution gadget to RCE) and `@vitest/mocker` (moderate, path traversal / arbitrary file read and code injection). | `app/package.json` / `package-lock.json` upgrade `vitest` `^3.2.4` → `^5.1.2`. `npm audit --json` and `npm audit --omit=dev --json` now report 0 vulnerabilities; OSV over the lock's 255 npm entries reports 0; all 68 Vitest specs pass on 5.1.2. |
+| R15 | **Tauri crate dependency advisories.** An OSV query over `app/src-tauri/Cargo.lock` found 11 vulnerable/unmaintained entries: `chrono`, `cookie`, `glib`, `proc-macro-error`, `serde_json` (3 advisories), `tao`, `url`, `zbus`, plus unmaintained `zbus_names`, `zvariant`, `zvariant_derive`. | `cargo update` in the app workspace took the semver-compatible fixes: `tauri 2.12.4 → 2.13.1`, `tauri-plugin-single-instance 2.5.4 → 2.5.5`, `serde_json 1.0.154 → 1.0.157`, `url 2.5.8 → 2.5.9`, `cookie 0.18.2 → 0.18.4`, `tao 0.37.1 → 0.38.0`, `glib 0.18.5 → 0.22.11`; `chrono` and `proc-macro-error` left the graph. Remaining 4 are Linux-only (`zbus 5.19.1` RUSTSEC-2026-0724 fixed in 6.9.0, plus unmaintained `zbus_names 4.3.5`, `zvariant 5.15.1`, `zvariant_derive 5.15.1`) pulled by the latest `tauri-plugin-single-instance 2.5.5`, which pins `zbus ^5.9` on Linux. They are not compiled on Windows/macOS; an upstream plugin release adopting zbus 6 is required (no local fork or override). Tauri check/clippy/test/build pass after the update. |
+| R16 | **Edge-case conversion behavior had no regression tests**: Unicode/Arabic file names and output collisions, missing engines, corrupted inputs and cancellation. | Five tests added in `crates/core/src/runner.rs`: `unicode_filename_converts_and_collides_without_clobbering` (Arabic/Indic-digit stem, `name 2.ext` collision, original untouched, no staging left), `missing_engine_reports_install_hint`, `corrupted_video_fails_with_a_diagnostic_and_leaves_no_output_or_staging` (real FFmpeg when present), `cancel_before_start_writes_nothing`, and `cancelling_a_running_ffmpeg_job_stops_it_and_cleans_up` (real 20 s clip, cancel mid-run, asserts cancelled error, no output, no `.zeidex*` staging). Core unit tests: 102 → 107, all pass. |
+
+### Verification (round 5, final tree)
+
+| Check | Result |
+|---|---|
+| Root `cargo fmt --all --check` | pass |
+| Root `cargo clippy --workspace --all-targets -- -D warnings` | pass, no manifest warnings |
+| Root `cargo test --workspace` | pass — core lib 107, bundle 4, extract_safety 1, offline 1 (CLI 0 tests); 113 total |
+| Root `cargo build -p zeidex-cli` (debug/release) | pass; release binary 3,708,450 bytes |
+| LocalDrop `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` | pass, 8 tests |
+| Tauri app crate `rustfmt --check` | pass |
+| Tauri `cargo check`, `cargo build` | pass (llvm-mingw `CC`/`AR`/`CXX` + `RUSTFLAGS='-C linker=rust-lld'`) |
+| Tauri `cargo clippy --all-targets -- -D warnings` | pass |
+| Tauri `cargo test` | 5 passed (2 capability, 1 hook, 2 engine_manager); bin/doc targets 0 tests |
+| Frontend `npx tsc --noEmit` | pass |
+| Frontend `npx vitest run` | 6 files, 68 tests pass (Vitest 5.1.2) |
+| Frontend `npm run build` | pass (Vite 7.3.8) |
+| Android (earlier round, unchanged since) | `:app:testDebugUnitTest` 72 tests pass, `:app:lintDebug` 0 errors, debug APK built (26,537,371 bytes, `versionName='1.3.0'`, `versionCode='4'`) |
+
+Real-engine smoke run (`packaging/smoke.sh target/debug/zeidex-convert.exe` from Git Bash with
+FFmpeg/FFprobe N-128718 in `PATH`): **passed=50 failed=0 skipped=34**. The 34 skips are the
+routes gated on engines not installed here: 10 need libvips (webp/pdf/png, resize, crop,
+background, compress percent, images-to-pdf, collage, web-set), 5 need Ghostscript (PDF→PNG,
+auto-redact, PDF→TXT, compress preset, OCR), 7 need qpdf (merge, split, pages, rotate, pages
+with rotate, strip PDF, arrange), 2 need Pandoc (docx/html), 7 need 7-Zip (archive
+zip/tgz/7z/password/split, tar.gz→zip, extract), 2 need ExifTool (exif, strip-exif) and 1 is
+the QR round-trip (qrencode + zbarimg). Log saved outside the repo at
+`C:\Users\ace\AppData\Local\Temp\opencode\smoke-windows3.log`.
+
+### Measured performance (release CLI, this host)
+
+Median of repeated wall-clock runs on `target/release/zeidex-convert.exe` (timings include
+process startup):
+
+| Operation | Median | Min–max | Runs |
+|---|---|---|---|
+| `zeidex-convert --version` (release) | 11.1 ms | 8.7–13.2 ms | 15 |
+| `zeidex-convert --version` (debug) | 13.5 ms | 10.8–16.9 ms | 15 |
+| `info clip.mp4` (6 s 640×360 H.264/AAC, probes ffprobe) | 69.5 ms | 66.8–81.0 ms | 7 |
+| `convert --to vtt subs.srt` (Arabic cue, pure Rust) | 22.7 ms | 20.5–38.5 ms | 7 |
+| `tool checksum data.bin` (32 MiB) | 230.0 ms | 198.5–293.6 ms | 5 |
+| `convert --to webm --quality 50 clip.mp4` (6 s clip, VP9) | 2,538.6 ms | 2,521.7–2,714.8 ms | 3 |
+| `tool compress --target 200KB clip.mp4` (two-pass) | 897.5 ms | 860.8–909.6 ms | 3 |
+
+The checksum sidecar matched Python `hashlib.sha256` on the same 32 MiB fixture. Artifact
+sizes measured: CLI debug exe 22,763,269 bytes, CLI release exe 3,708,450 bytes; Tauri debug
+exe 317,084,672 bytes (debug, not a shipped size); `app/ui-dist` 516,929 bytes total
+(442,429 JS, 42,188 CSS, 2,381 HTML, 29,931 PNG), ~153 kB gzipped as reported by Vite;
+Android debug APK 26,537,371 bytes.
+
+### Dependency and license audit
+
+- **npm** (`app`): `npm audit` before 3 vulnerabilities (1 moderate, 2 critical) → after 0
+  (all and production-only). `npm query *`: 178 installed packages, all with a license field:
+  MIT 148, ISC 6, Apache-2.0 6, BlueOak-1.0.0 4, MIT-0 2, 0BSD 2, Apache-2.0 OR MIT 2,
+  BSD-2-Clause 2, BSD-3-Clause 2, MPL-2.0 2, CC-BY-4.0 1, CC0-1.0 1.
+- **OSV npm** (`package-lock.json`, 255 entries): 0 vulnerable after the update.
+- **Rust (root workspace)**: 2 resolved packages (local `zeidex-core`, `zeidex-cli`), MIT,
+  0 missing license, 0 OSV vulns (zero third-party dependencies).
+- **Rust (LocalDrop)**: 22 resolved packages, 0 missing license, 0 OSV vulns; all permissive:
+  17 `MIT OR Apache-2.0`, 2 MIT, 1 `Apache-2.0 AND ISC`, 1 ISC,
+  1 `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`.
+- **Rust (Tauri app workspace)**: 505 resolved packages, 0 missing license field. Licenses
+  are permissive or choice-of-permissive (MIT / Apache-2.0 / BSD / ISC / Zlib / Unicode-3.0 /
+  Unlicense / BSL-1.0 / CC0 / MPL-2.0 file-level copyleft; 2 packages offer
+  `MIT OR Apache-2.0 OR LGPL-2.1-or-later`). No GPL-only or AGPL-only crate is in the resolved
+  graph. OSV before 11 vulnerable entries → after 4 Linux-only DBus/zvariant entries detailed
+  in R15. `cargo audit`/`cargo-deny` were not installed; OSV's `querybatch` API was queried
+  directly from the lockfiles (same advisory database source as RustSec), so this is an exact
+  lockfile match, not a build-time scan.
+- Root `Cargo.lock` has no registry packages; LocalDrop lock has 20 registry packages; Tauri
+  lock has 502 registry packages after the update.
+
+## 11. Requirements traceability
+
+| # | Assignment requirement | Finding / ID | Implemented in | Test / evidence |
+|---|---|---|---|---|
+| 1 | Android CI `setup-android@v3` `Failed to find package 'tools'` | U4 | `android/.github/workflows/{android,release}.yml`, root `.github/workflows/build.yml` use `setup-android@v4` with `platform-tools platforms;android-35 build-tools;35.0.0`; current action majors | Android Gradle run: 72 tests pass, lint 0 errors, debug APK built; root CI Android job checks out the public submodule recursively and verifies APK versionName/versionCode |
+| 2 | Strict update manifest parsing | U1 | `crates/core/src/update.rs` (strict RFC 8259 parser, allowlist, HTTPS/64-hex/paired signature rules) | Core unit tests + `cargo test --workspace` (107 core unit tests, bundle/extract-safety/offline integration) |
+| 3 | Desktop authenticity must not be mislabelled as a signature | U2 | `crates/core/src/ed25519.rs`, canonical payload `zeidex-update-package-v1`, `RELEASE_SIGNING_KEYS` stays empty; CLI prints `checksum-only (no publisher signature)` | Ed25519 unit tests (ephemeral keys), CLI `update`/`update --verify` output; no fake keys |
+| 4 | Android updater accepted permissive manifests and did not pin one signer | U5 | `UpdateChecker.kt` strict manifest schema, HTTPS/64-hex, certificate pins, bounded reads, APK must match pinned + installed cert | 35 `UpdateCheckerTest` tests pass |
+| 5 | Manifests carried unbacked Android signature fields | U6 | Removed `signature`/`signing_key_id` from `packaging/updates/manifest.json` and `android/updates/manifest.json` | Byte-identical manifests (SHA-256 `0D065BB55653C97A2C5EC91404AA9352A9683E76D23A86A4F3C140F1281BCFFA`); Android tests assert schema/version parity |
+| 6 | Engine manager trusted download specs and extracted over the live target | U7 | `app/src-tauri/src/engine_manager.rs`: HTTPS/64-hex validation, curl flags/retries/timeouts, declared-size check, unique staging dir, extract-then-rename, model entry/name validation | Unit tests in `engine_manager.rs` |
+| 7 | Desktop UI contrast/a11y and modernization | U8, D1–D6 | `app/src/styles.css` tokens, focus/hover, `.table-wrap`, modal classes, reduced-motion; new `app/src/components/Icon.tsx`; Home/Modals/Settings/Jobs/Shelf/Editor/ParamsForm/Home changes; i18n keys (`colStatus`, `colEngine`, `colLocation`, `colActions`, `noJobs`) | `npx tsc --noEmit`, `npx vitest run` (6 files, 68 tests), `npm run build`; visual pass with before/after screenshots (host UI screenshots captured via static server + IPC shim) |
+| 8 | LocalDrop and Tauri compile checks | R12 | llvm-mingw stand-in toolchain (`CC`/`AR`/`CXX`) plus `RUSTFLAGS='-C linker=rust-lld'`; `build.rs` links the Common-Controls resource into test targets | LocalDrop: fmt/clippy/test all pass (8 tests). Tauri: fmt/check/clippy/test (5)/build all pass on this host |
+| 9 | Hosting and release artifacts | external evidence | `https://zeidexsoft.com/updates/manifest.json` → HTTP 200 `text/html` (96,322 bytes, SPA shell); raw GitHub manifest → HTTP 200 `text/plain` (12,770 bytes, `manifest_version` 1, 6 packages) | Clients detect the HTML shell and fall back to the raw manifest; `zeidex-convert-android` v1.3.0 APK downloaded: 19,844,113 bytes, SHA-256 `25620bd727d8db9506083a6de356357e1eedea1db79d45b62d6db1dc0c3cbfbc` (matches manifest and GitHub API digest); `apksigner verify --print-certs`: scheme v2 verified, 1 signer, certificate SHA-256 `d24bf9dfb3f1b9acb0f48fb1940b3eacc3875cdb19e7869f4b1281fdecb9366e` = `OFFICIAL_CERT_SHA256` |
+| 10 | All six manifest digests match published release assets | external evidence | GitHub release API (`zeiad6/zeidexfileconventer`, `zeiad6/zeidex-convert-android`) asset digests and sizes match every manifest entry | All 6 manifest packages matched; APK/AAB digests listed above |
+| 11 | Real-engine two-pass compression on FFmpeg 9 | R11 | `crates/core/src/plan.rs` (`-pass:v`, `-passlogfile:v`), `compress_strategies` regression test | Real FFmpeg N-128718 smoke: `tool compress --target 200KB clip.mp4` passes; smoke 50 passed / 0 failed / 34 skipped |
+| 12 | Conversion edge cases (Unicode names, collisions, missing engine, corrupt input, cancellation) | R16 | `crates/core/src/runner.rs` five new tests | Root tests: 107 core unit tests pass, including mid-run FFmpeg cancellation with no output or staging left |
+| 13 | Frontend and Rust dependency security | R14, R15 | `app/package.json`, `app/package-lock.json`, `app/src-tauri/Cargo.lock` | `npm audit`: 0; OSV npm 0/255; OSV crates root/localdrop 0; Tauri 4 remaining Linux-only zbus/zvariant entries blocked on an upstream plugin pin |
+| 14 | License inventory | R13 | `crates/core/Cargo.toml`, `crates/cli/Cargo.toml`, `crates/localdrop/Cargo.toml` | `cargo metadata --locked`: 0 packages missing a license field in 2 / 22 / 505 resolved packages; `npm query *`: 178 packages, all licensed |
+| 15 | Measured performance | — | release CLI and built `ui-dist` | Table in §10: startup 11.1 ms, SRT→VTT 22.7 ms, 32 MiB SHA-256 230.0 ms, 6 s clip→WebM 2,538.6 ms, two-pass 200KB 897.5 ms |
+
+### External evidence (recorded)
+
+- Manifest at the primary domain still answers with the SPA shell (the site is a static
+  marketing page at that path). The raw GitHub manifest works and is the fallback.
+- Android release signing identity is verified against the compiled
+  `OFFICIAL_CERT_SHA256` pin; the v1.2.0 assets were signed by a different key
+  (`fb4994b5…`) and are rejected by the updater.
+- Desktop update authenticity remains checksum-only until a real offline Ed25519 release
+  key is generated and pinned; never invent a key or signature.
+
+### Remaining limitations
+
+- Tauri compiles, lints, tests (5) and links on this host via llvm-mingw + `rust-lld`, but the
+  GUI runtime was not launched here and bundle installers (NSIS/DMG/AppImage) were not built
+  locally; those remain on `windows-latest` / `ubuntu-24.04` CI and real hardware.
+- Four Linux-only advisory entries remain in the Tauri lockfile (`zbus 5.19.1` RUSTSEC-2026-0724
+  and unmaintained `zbus_names`/`zvariant`/`zvariant_derive`) because the latest
+  `tauri-plugin-single-instance 2.5.5` pins `zbus ^5.9`; they are absent from Windows and macOS
+  builds and will clear when the upstream plugin adopts zbus 6.9+.
+- `packaging/smoke.sh` ran with only FFmpeg/FFprobe installed: 50 passed, 34 skipped (libvips,
+  Ghostscript, qpdf, Pandoc, 7-Zip, ExifTool, qrencode, ZBar); those routes are covered here
+  only by unit/plan tests.
+- Android was verified with Gradle unit tests (72), lint (0 errors) and a debug APK build
+  earlier in this work; no emulator or physical device was available, so runtime UI behavior
+  and signed release APK/AAB builds remain CI-only (no release keystore on this host).
+- The primary domain still serves the SPA HTML for `/updates/manifest.json` and
+  `/downloads/<apk>`; clients fall back to the raw GitHub manifest.
+- Desktop update publisher signature is still absent (checksum-only, honestly reported)
+  until a real offline Ed25519 release key exists.
+
+## 12. Round 6 (Zeidex Workbench visual system with copy-any-ui)
+
+The UI was restyled with the four `copy-any-ui` skills (brand, direct, motion, apply) at
+version 2.3.0. The gallery themes were rejected because they replace the orange that makes
+Zeidex recognisable; instead `BRAND.md` and `DESIGN.md` define a custom **Zeidex Workbench**
+("Paper & Ember") direction: warm paper surfaces, ink text, the existing ember orange as the
+single accent, IBM Plex Sans Arabic for both scripts, IBM Plex Mono for counters and paths,
+a 10 px base radius, and a calm motion preset. Both files are valid `copy-any-ui` inputs and
+are where colour, type, radius or motion should be changed.
+
+What changed:
+
+- `npx copy-any-ui apply ..\DESIGN.md --cwd app --css src/styles.css` wrote the light/dark
+  semantic tokens (`--background`, `--foreground`, `--card`, `--muted-foreground`, `--primary`,
+  `--primary-foreground`, `--border`, `--destructive`, `--ring`, chart tokens, type scale,
+  radius `0.625rem`, `--cui-*` motion tokens and font imports) into the marked blocks at the
+  top and bottom of `app/src/styles.css`. Generated chart colours `chart-2`/`chart-3` were
+  contrast-adjusted by the tool.
+- App tokens in `:root` now derive from the generated semantic tokens with `color-mix()`
+  (`--sheet`, `--seg`, `--seg-line`, `--accent-soft`, `--sub`) plus the app-only colours
+  (`--accent-ink`, `--ok`, `--on-ok`, shadows). Dead `:root[data-theme]` blocks were removed
+  (nothing referenced them). Old token names were migrated in `app/src/styles.css` and the TSX
+  utility classes in `Home.tsx`, `Modals.tsx`, `SettingsView.tsx`, `Jobs.tsx`, `Wheel.tsx`
+  and `ErrorReportModal.tsx` (`bg-bg` → `bg-background`, `text-muted` →
+  `text-muted-foreground`, `border-line` → `border-border`, `text-bad` → `text-destructive`,
+  `var(--accent)` → `var(--primary)`, etc.).
+- Contrast: `#D9640C` with `--primary-foreground #241306` is ~4.9:1; the primary hover mixes
+  88 % primary with white instead of black because darkening the orange under dark ink drops
+  below WCAG AA. Focus rings use `--ring`; `--accent-ink` stays for small text on soft washes.
+- Motion: the calm preset (`--cui-duration-fast` 120 ms, base 200 ms, slow 320 ms,
+  `--cui-ease-out cubic-bezier(0.2, 0.8, 0.2, 1)`, `--cui-press-scale 0.99`) drives base button
+  press feedback and the `.view`, `.modal-card`, `.drop`, `.wheel-wedge`, `.orb` and
+  `.page-card img` transitions. The existing `prefers-reduced-motion` rules remain.
+- Fonts: `@fontsource/ibm-plex-sans-arabic` 6.0.0 (400/500/600/700) and
+  `@fontsource/ibm-plex-mono` 6.0.1 (400/500/600) are dependencies of `app/`; Vite emits the
+  `.woff2` files into `ui-dist/assets`, so the app still makes no network requests at runtime.
+- Translucency: copy-any-ui's unlayered `html body { background-color: var(--background) }`
+  would hide the desktop behind the studio sheet and the `html.clear` wheel/orb windows. An
+  unlayered override placed after the generated block restores `html body { background-color:
+  var(--sheet) }` and `html.clear, html.clear body { background: transparent; overflow: hidden }`.
+- Layout fixes from the visual pass: `.studio` now uses a bounded single column
+  (`minmax(0, 1fr)`) so the topbar can no longer exceed the window, `.studio-body` got
+  `min-width: 0`, `.topbar-lead` flexes with an ellipsised `#hook`, and `.drop` is a centered
+  flex column with a 10 px gap.
+- `.copy-any-ui/` (apply backups and history) is ignored in `.gitignore`.
+
+Verification:
+
+- `npx copy-any-ui lint ./DESIGN.md`: 0 errors, 18 expected warnings (unsupported component
+  sub-tokens and unreferenced palette aliases). `--dry-run` after apply reports "already
+  wears Zeidex Workbench. Nothing would change."
+- `npx tsc --noEmit`: pass. `npx vitest run`: 6 files, 68 tests pass. `npm run build`: pass
+  (Vite 7.3.8, hashed `.woff2` assets emitted).
+- Static harness pass (`http://127.0.0.1:8791`, Tauri IPC shim): Home light/dark EN and
+  Arabic RTL, Tools, Settings (long page scrolls inside `.views`), Watch folders, Shelf, Jobs,
+  Wheel and the Shelf orb. `html.clear` keeps transparent `html`/`body` backgrounds, the
+  computed body font starts with `"IBM Plex Sans Arabic"`, and the page has no document
+  overflow (`scrollWidth`/`scrollHeight` equal the 774×634 viewport). The editor shell loads;
+  the mock returns `editor_state: null`, so the editor canvas was not exercised in the harness.

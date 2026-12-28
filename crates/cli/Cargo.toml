@@ -4,6 +4,9 @@ description = "Command-line front end for Zeidex Convert"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
 
 [[bin]]
 name = "zeidex-convert"

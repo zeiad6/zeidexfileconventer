@@ -6,6 +6,7 @@
 
 import { useEffect, useState } from 'react';
 import { copyText, saveDiagnosticReport } from '../lib/api';
+import { Icon } from './Icon';
 import { useI18n } from '../lib/i18n';
 import type { DiagnosticsReport } from '../lib/types';
 
@@ -55,8 +56,8 @@ export function ErrorReportModal({ open, onClose, report, loading, failedJobs = 
       <div className="modal-card wide max-w-[660px]" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <h3 id="errorReportTitle">{t('errorReportTitle')}</h3>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
-            ✕
+          <button type="button" autoFocus className="icon-btn" onClick={onClose} aria-label={t('close')}>
+            <Icon name="x" size={14} />
           </button>
         </div>
 
@@ -66,15 +67,15 @@ export function ErrorReportModal({ open, onClose, report, loading, failedJobs = 
           ) : (
             <>
               {report && (
-                <div className="flex flex-wrap gap-3 text-xs text-muted" dir="ltr">
+                <div className="flex flex-wrap gap-3 text-xs text-muted-foreground" dir="ltr">
                   <span>
-                    OS: <strong>{report.os}</strong> ({report.arch})
+                    {t('osLabel')}: <strong>{report.os}</strong> ({report.arch})
                   </span>
                   <span>
                     v<strong>{report.app_version}</strong>
                   </span>
                   <span>
-                    Profile: <strong>{report.profile}</strong>
+                    {t('profileLabel')}: <strong>{report.profile}</strong>
                   </span>
                 </div>
               )}
@@ -86,20 +87,20 @@ export function ErrorReportModal({ open, onClose, report, loading, failedJobs = 
               {failingEngines.length > 0 && (
                 <div className="flex flex-col gap-1.5">
                   {failingEngines.map((eng) => (
-                    <div key={eng.id} className="rounded-md border border-bad/40 bg-bg p-2 text-xs">
+                    <div key={eng.id} className="rounded-md border border-destructive/40 bg-background p-2 text-xs">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <strong className="bad">{eng.name}</strong>
-                        <span className="font-mono text-muted" dir="ltr">
+                        <span className="font-mono text-muted-foreground" dir="ltr">
                           exit={eng.exit_code ?? '—'}
                         </span>
                       </div>
                       {eng.path && (
-                        <div className="mt-1 font-mono text-[11px] text-muted break-all" dir="ltr">
+                        <div className="mt-1 font-mono text-[11px] text-muted-foreground break-all" dir="ltr">
                           {eng.path}
                         </div>
                       )}
                       {eng.stderr && (
-                        <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap rounded bg-surface p-1.5 font-mono text-[11px]" dir="ltr">
+                        <pre className="mt-1 max-h-24 overflow-auto whitespace-pre-wrap rounded bg-background p-1.5 font-mono text-[11px]" dir="ltr">
                           {eng.stderr}
                         </pre>
                       )}
@@ -112,11 +113,11 @@ export function ErrorReportModal({ open, onClose, report, loading, failedJobs = 
                 <div className="flex flex-col gap-1">
                   <strong className="text-xs">{t('failedJobsTitle')}</strong>
                   {failedJobs.map((j, idx) => (
-                    <div key={`${j.name}-${idx}`} className="rounded-md border border-line bg-bg p-2 text-xs">
+                    <div key={`${j.name}-${idx}`} className="rounded-md border border-border bg-background p-2 text-xs">
                       <div className="font-semibold" dir="auto">
                         {j.name}
                       </div>
-                      <pre className="mt-1 max-h-20 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-bad" dir="ltr">
+                      <pre className="mt-1 max-h-20 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-destructive" dir="ltr">
                         {j.error}
                       </pre>
                     </div>
@@ -127,7 +128,7 @@ export function ErrorReportModal({ open, onClose, report, loading, failedJobs = 
               <pre
                 id="diagnosticReportLog"
                 dir="ltr"
-                className="max-h-52 overflow-auto rounded-lg border border-line bg-bg p-2.5 font-mono text-[11px] leading-relaxed"
+                className="max-h-52 overflow-auto rounded-lg border border-border bg-background p-2.5 font-mono text-[11px] leading-relaxed"
               >
                 {text}
               </pre>

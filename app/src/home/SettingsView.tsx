@@ -9,6 +9,7 @@
 
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { copyText, exportRecipes, getSettings, importRecipes, pickFolder, setSettings } from '../lib/api';
+import { Icon } from '../components/Icon';
 import { useI18n } from '../lib/i18n';
 import type { Recipe, Settings, WatchRule } from '../lib/types';
 
@@ -231,7 +232,7 @@ export function SettingsView({ flashWatch = false }: { flashWatch?: boolean }) {
                   {activeFavs.map((fmt, idx) => (
                     <span
                       key={fmt}
-                      className="inline-flex items-center gap-1 rounded-md border border-line bg-bg px-2 py-0.5 text-xs"
+                      className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-xs"
                     >
                       <code>{fmt.toUpperCase()}</code>
                       <button
@@ -246,7 +247,7 @@ export function SettingsView({ flashWatch = false }: { flashWatch?: boolean }) {
                           })
                         }
                       >
-                        ↑
+                        <Icon name="chevronUp" size={14} />
                       </button>
                       <button
                         type="button"
@@ -260,14 +261,14 @@ export function SettingsView({ flashWatch = false }: { flashWatch?: boolean }) {
                           })
                         }
                       >
-                        ↓
+                        <Icon name="chevronDown" size={14} />
                       </button>
                       <button
                         type="button"
                         aria-label={`${t('remove')} ${fmt}`}
                         onClick={() => setActiveFavs((list) => list.filter((x) => x !== fmt))}
                       >
-                        ✕
+                        <Icon name="x" size={14} />
                       </button>
                     </span>
                   ))}
@@ -347,7 +348,7 @@ export function SettingsView({ flashWatch = false }: { flashWatch?: boolean }) {
               <textarea
                 id="importRecipesText"
                 rows={4}
-                className="w-full rounded-md border border-line bg-bg p-2 font-mono text-xs"
+                className="w-full rounded-md border border-border bg-background p-2 font-mono text-xs"
                 placeholder={t('pasteRecipeJson')}
                 value={importText}
                 onChange={(e) => setImportText(e.target.value)}
@@ -416,7 +417,7 @@ function RecipeRow({ row, onRemove }: { row: RecipeRow; onRemove: () => void }) 
       <input className="r-name" placeholder={t('recipeName')} defaultValue={row.name} />
       <input className="r-steps wide" placeholder={t('recipeSteps')} defaultValue={row.steps} />
       <button type="button" onClick={onRemove} aria-label={t('remove')}>
-        ✕
+        <Icon name="x" size={14} />
       </button>
     </div>
   );
@@ -444,7 +445,7 @@ function WatchRuleRow({ row, onRemove }: { row: WatchRow; onRemove: () => void }
         {t('on')}
       </label>
       <button type="button" onClick={onRemove} aria-label={t('remove')}>
-        ✕
+        <Icon name="x" size={14} />
       </button>
     </div>
   );

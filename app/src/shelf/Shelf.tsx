@@ -18,6 +18,7 @@ import {
   showHome,
   wheelAtShelf,
 } from '../lib/api';
+import { Icon } from '../components/Icon';
 import { useI18n } from '../lib/i18n';
 
 /** Pixels the pointer must travel before a press becomes a file drag. */
@@ -77,7 +78,7 @@ export function Shelf() {
       className={`orb${over ? ' over' : ''}`}
       title="Zeidex Convert"
       data-tauri-drag-region={held ? undefined : ''}
-      aria-label="Zeidex floating shelf"
+      aria-label={t('shelfAria')}
       onKeyDown={async (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
@@ -107,7 +108,7 @@ export function Shelf() {
         transition={{ duration: 0.4 }}
         aria-hidden="true"
       >
-        ⇄
+        <Icon name="swap" size={14} />
       </motion.span>
       {held > 0 && (
         <span id="badge" className="orb-badge" aria-label={`${held} ${t('selected')}`}>

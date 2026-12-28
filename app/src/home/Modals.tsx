@@ -4,6 +4,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { version as APP_VERSION } from '../../package.json';
 import { copyText, openExternal } from '../lib/api';
+import { Icon } from '../components/Icon';
 import { useI18n } from '../lib/i18n';
 
 const DEV_URL = 'https://zeidexlink.zeidexsoft.com/zeidex';
@@ -48,7 +49,7 @@ function CopyBox({ id, label, value }: { id?: string; label?: string; value: str
   const [copied, setCopied] = useState(false);
   return (
     <div className="flex flex-col gap-1">
-      {label && <span className="text-[11px] font-semibold text-muted">{label}</span>}
+      {label && <span className="text-[11px] font-semibold text-muted-foreground">{label}</span>}
       <div className="copy-box">
         <code id={id}>{value}</code>
         <button
@@ -72,12 +73,12 @@ export function AboutModal({ open, onClose, onDonate }: { open: boolean; onClose
   if (!open) return null;
   return (
     <Shell id="aboutModal" onClose={onClose}>
-      <div className="modal-header flex items-start justify-between gap-3 border-b border-line pb-3">
+      <div className="modal-header flex items-start justify-between gap-3 border-b border-border pb-3">
         <div className="flex items-center gap-3">
           <img src="/icon.png" alt="" className="h-[42px] w-[42px] object-contain" />
           <div>
             <h2 className="m-0 text-lg font-bold">{t('aboutTitle')}</h2>
-            <div className="badge mt-1 inline-block rounded-xl border border-line bg-bg px-2 py-0.5 text-[11px] font-semibold text-accent">
+            <div className="badge mt-1 inline-block rounded-xl border border-border bg-background px-2 py-0.5 text-[11px] font-semibold text-accent-ink">
               {t('version')} {APP_VERSION}
             </div>
           </div>
@@ -90,14 +91,14 @@ export function AboutModal({ open, onClose, onDonate }: { open: boolean; onClose
           aria-label={t('close')}
           onClick={onClose}
         >
-          ✕
+          <Icon name="x" size={14} />
         </button>
       </div>
 
       <div className="modal-body flex flex-col gap-3.5">
         <p className="m-0 text-sm leading-relaxed">{t('aboutDesc')}</p>
-        <div className="flex flex-col gap-2.5 rounded-[10px] border border-line bg-bg p-3.5">
-          <div className="text-sm font-bold text-accent">{t('developedBy')}</div>
+        <div className="flex flex-col gap-2.5 rounded-[10px] border border-border bg-background p-3.5">
+          <div className="text-sm font-bold text-accent-ink">{t('developedBy')}</div>
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
@@ -105,7 +106,7 @@ export function AboutModal({ open, onClose, onDonate }: { open: boolean; onClose
               className="btn-primary-link"
               onClick={() => void openExternal(DEV_URL)}
             >
-              <span className="icon">🌐</span> <span>{t('visitDev')}</span>
+              <Icon name="globe" size={14} /> <span>{t('visitDev')}</span>
             </button>
             <button
               type="button"
@@ -113,15 +114,15 @@ export function AboutModal({ open, onClose, onDonate }: { open: boolean; onClose
               className="btn-secondary-link"
               onClick={() => void openExternal(SITE_URL)}
             >
-              <span className="icon">🔗</span> <span>{t('visitSite')}</span>
+              <Icon name="link" size={14} /> <span>{t('visitSite')}</span>
             </button>
           </div>
         </div>
       </div>
 
-      <div className="modal-footer flex justify-end gap-2 border-t border-line pt-3.5">
+      <div className="modal-footer flex justify-end gap-2 border-t border-border pt-3.5">
         <button type="button" id="aboutDonateBtn" className="btn-action" onClick={onDonate}>
-          <span className="icon">❤️</span> <span>{t('donate')}</span>
+          <Icon name="heart" size={14} /> <span>{t('donate')}</span>
         </button>
         <button type="button" id="closeAboutBtn2" className="btn-secondary" onClick={onClose}>
           {t('close')}
@@ -136,10 +137,10 @@ export function DonateModal({ open, onClose }: { open: boolean; onClose: () => v
   if (!open) return null;
   return (
     <Shell id="donateModal" wide onClose={onClose}>
-      <div className="modal-header flex items-start justify-between gap-3 border-b border-line pb-3">
+      <div className="modal-header flex items-start justify-between gap-3 border-b border-border pb-3">
         <div>
-          <h2 className="m-0 text-lg font-bold">❤️ {t('donateTitle')}</h2>
-          <div className="mt-1 text-[13px] text-muted">{t('paymentMethods')}</div>
+          <h2 className="m-0 text-lg font-bold"><Icon name="heart" size={16} /> {t('donateTitle')}</h2>
+          <div className="mt-1 text-[13px] text-muted-foreground">{t('paymentMethods')}</div>
         </div>
         <button
           type="button"
@@ -149,7 +150,7 @@ export function DonateModal({ open, onClose }: { open: boolean; onClose: () => v
           aria-label={t('close')}
           onClick={onClose}
         >
-          ✕
+          <Icon name="x" size={14} />
         </button>
       </div>
 
@@ -158,59 +159,59 @@ export function DonateModal({ open, onClose }: { open: boolean; onClose: () => v
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="pay-card">
             <div className="flex items-center gap-2.5">
-              <span className="text-2xl">🏦</span>
+              <Icon name="folder" size={24} />
               <div>
                 <h3 className="m-0 text-sm font-bold">{t('kuraimi')}</h3>
-                <span className="text-[11px] text-muted">{t('payRegion')}</span>
+                <span className="text-[11px] text-muted-foreground">{t('payRegion')}</span>
               </div>
             </div>
-            <p className="m-0 text-xs leading-snug text-muted">{t('kuraimiDesc')}</p>
+            <p className="m-0 text-xs leading-snug text-muted-foreground">{t('kuraimiDesc')}</p>
             <CopyBox value={KURAIMI} />
           </div>
 
           <div className="pay-card">
             <div className="flex items-center gap-2.5">
-              <span className="text-2xl">⭐</span>
+              <Icon name="star" size={24} />
               <div>
                 <h3 className="m-0 text-sm font-bold">{t('stars')}</h3>
-                <span className="text-[11px] text-muted">{t('payInstant')}</span>
+                <span className="text-[11px] text-muted-foreground">{t('payInstant')}</span>
               </div>
             </div>
-            <p className="m-0 text-xs leading-snug text-muted">{t('starsDesc')}</p>
+            <p className="m-0 text-xs leading-snug text-muted-foreground">{t('starsDesc')}</p>
             <button
               type="button"
               id="starsLinkBtn"
               className="btn-secondary-link"
               onClick={() => void openExternal(DEV_URL)}
             >
-              <span className="icon">✈️</span> <span>{t('onlineDonation')}</span>
+              <Icon name="globe" size={14} /> <span>{t('onlineDonation')}</span>
             </button>
           </div>
 
           <div className="pay-card sm:col-span-2">
             <div className="flex items-center gap-2.5">
-              <span className="text-2xl">🪙</span>
+              <Icon name="coin" size={24} />
               <div>
                 <h3 className="m-0 text-sm font-bold">{t('crypto')}</h3>
-                <span className="text-[11px] text-muted">{t('payChain')}</span>
+                <span className="text-[11px] text-muted-foreground">{t('payChain')}</span>
               </div>
             </div>
-            <p className="m-0 text-xs leading-snug text-muted">{t('cryptoDesc')}</p>
+            <p className="m-0 text-xs leading-snug text-muted-foreground">{t('cryptoDesc')}</p>
             <div className="flex flex-col gap-2">
-              <CopyBox label="USDT (TRC-20):" value={USDT} />
+              <CopyBox label={t('usdtLabel')} value={USDT} />
               <CopyBox label={t('tonLabel')} value={TON} />
             </div>
           </div>
 
           <div className="pay-card sm:col-span-2">
             <div className="flex items-center gap-2.5">
-              <span className="text-2xl">💳</span>
+              <Icon name="card" size={24} />
               <div>
                 <h3 className="m-0 text-sm font-bold">{t('paypal')}</h3>
-                <span className="text-[11px] text-muted">Visa / Mastercard / PayPal</span>
+                <span className="text-[11px] text-muted-foreground">Visa / Mastercard / PayPal</span>
               </div>
             </div>
-            <p className="m-0 text-xs leading-snug text-muted">{t('paypalDesc')}</p>
+            <p className="m-0 text-xs leading-snug text-muted-foreground">{t('paypalDesc')}</p>
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
@@ -218,7 +219,7 @@ export function DonateModal({ open, onClose }: { open: boolean; onClose: () => v
                 className="btn-primary-link"
                 onClick={() => void openExternal(DEV_URL)}
               >
-                <span className="icon">🌐</span> <span>{t('onlineDonation')}</span>
+                <Icon name="globe" size={14} /> <span>{t('onlineDonation')}</span>
               </button>
               <button
                 type="button"
@@ -226,14 +227,14 @@ export function DonateModal({ open, onClose }: { open: boolean; onClose: () => v
                 className="btn-secondary-link"
                 onClick={() => void openExternal(SITE_URL)}
               >
-                <span className="icon">🔗</span> <span>{t('visitSite')}</span>
+                <Icon name="link" size={14} /> <span>{t('visitSite')}</span>
               </button>
             </div>
           </div>
         </div>
       </div>
 
-      <div className="modal-footer flex justify-end gap-2 border-t border-line pt-3.5">
+      <div className="modal-footer flex justify-end gap-2 border-t border-border pt-3.5">
         <button type="button" id="closeDonateBtn2" className="btn-secondary" onClick={onClose}>
           {t('close')}
         </button>

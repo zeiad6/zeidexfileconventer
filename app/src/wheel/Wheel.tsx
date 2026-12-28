@@ -664,7 +664,7 @@ export function Wheel() {
         className="wheel-svg"
         viewBox="0 0 480 480"
         role="menu"
-        aria-label="Zeidex wheel: modes, choices and options"
+        aria-label={t('wheelAria')}
         onDragStart={(e) => e.preventDefault()}
       >
         <defs>
@@ -803,7 +803,7 @@ export function Wheel() {
               cy={C}
               r={HUB_R - 4}
               fill="none"
-              stroke={microJob.state === 'done' ? 'var(--ok)' : 'var(--accent)'}
+              stroke={microJob.state === 'done' ? 'var(--ok)' : 'var(--primary)'}
               strokeWidth={4}
               strokeLinecap="round"
               strokeDasharray={RING_CIRCUMFERENCE}

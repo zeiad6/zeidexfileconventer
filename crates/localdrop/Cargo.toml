@@ -4,6 +4,7 @@ description = "LocalDrop: hand files from Zeidex Convert to a phone on the same 
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.80"
+license = "MIT"
 publish = false
 
 # Its own workspace on purpose: the root crates (core, cli) have zero dependencies and build

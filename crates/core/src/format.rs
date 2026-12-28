@@ -68,7 +68,12 @@ impl Category {
             Category::Ebook => &["epub", "mobi", "azw3", "fb2"],
             Category::Subtitle => &["srt", "vtt", "ass", "ssa", "smi", "lrc"],
             Category::Archive => {
-                &["zip", "tar", "tgz", "gz", "7z", "rar", "bz2", "xz", "tbz2", "txz", "cab", "iso", "deb", "rpm"]
+                // `tar7z` and `tz` are the aliases `ext_of` folds `.tar.7z` / `.tar.z` into; an
+                // alias with no category here makes those files invisible to the whole app.
+                &[
+                    "zip", "tar", "tgz", "gz", "7z", "rar", "bz2", "xz", "tbz2", "txz", "cab", "iso", "deb", "rpm",
+                    "tar7z", "tz",
+                ]
             }
         }
     }
@@ -80,7 +85,9 @@ impl Category {
             }
             Category::Video => &["mp4", "mov", "mkv", "webm", "avi", "wmv", "gif", "mp3", "m4a", "wav"],
             Category::Audio => &["mp3", "m4a", "wav", "flac", "ogg", "opus", "aiff", "wma", "ac3"],
-            Category::Pdf => &["docx", "pptx", "xlsx", "epub", "txt", "md", "jpg", "png"],
+            // `xlsx` is absent on purpose: LibreOffice has no Calc PDF importer, so a
+            // PDF → spreadsheet job cannot be planned (the planner says so if asked directly).
+            Category::Pdf => &["docx", "pptx", "epub", "txt", "md", "jpg", "png"],
             Category::Document => &["pdf", "docx", "odt", "rtf", "md", "txt", "html", "epub"],
             Category::Slides => &["pdf", "pptx", "odp", "png", "jpg"],
             Category::Spreadsheet => &["xlsx", "ods", "csv", "tsv", "pdf", "html"],

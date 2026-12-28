@@ -7,6 +7,7 @@
 
 import { useRef, useState, type FormEvent } from 'react';
 import { pickFiles } from '../lib/api';
+import { Icon } from './Icon';
 import { useI18n } from '../lib/i18n';
 import type { Choice } from '../lib/types';
 
@@ -52,13 +53,14 @@ export function ParamsForm({ choice, onSubmit, onCancel, variant = 'params', id 
             <button
               type="button"
               className="mt-1"
+              aria-label={t('choose')}
               onClick={async () => {
                 const picked = await pickFiles();
                 const input = form.current?.querySelector<HTMLInputElement>(`input[name="${p.key}"]`);
                 if (picked.length && input) input.value = picked[0];
               }}
             >
-              …
+              <Icon name="plus" size={14} />
             </button>
           )}
         </label>

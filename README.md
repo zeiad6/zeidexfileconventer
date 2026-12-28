@@ -43,7 +43,8 @@
 | 🎯 | **العجلة**: تحويل بالسحب والإفلات إلى 40+ صيغة بضغطة واحدة |
 | 🖼️ | **الصور**: JPEG، PNG، WebP، AVIF، HEIC، TIFF، GIF، BMP، SVG، ICO، PDF، مع قصّ بنِسب جاهزة وإزالة EXIF |
 | 🎬 | **الفيديو**: MP4، MKV، WebM، MOV، AVI، GIF، MP3، M4A، WAV؛ ضغط، قصّ، تسريع، تدوير، دمج |
-| 📄 | **المستندات**: PDF ↔ DOCX، PDF → صور، دمج وتقسيم وترتيب صفحات PDF، Markdown/HTML/EPUB/DOCX عبر Pandoc |
+| 📄 | **المستندات**: DOCX/ODT → PDF، PDF → DOCX، PDF → صور، دمج وتقسيم وترتيب صفحات PDF، وMarkdown/HTML/EPUB/DOCX عبر Pandoc. مسارات PDF ↔ Office تحتاج LibreOffice مكتملاً (Writer/Impress)؛ و**PDF → XLSX غير مدعوم** لأن LibreOffice لا يملك مرشّح استيراد PDF إلى Calc، فيُرفض الطلب برسالة واضحة بدل إنتاج ملف مضلّل |
+| 🔎 | **التعرّف على النص (OCR)**: صفحة بصفحة من PDF ممسوح أو صورة إلى PDF قابل للبحث أو نص أو Markdown أو JSON، بالعربية والإنجليزية؛ الصفحة التي تحمل طبقة نص تُنسخ كما هي، و`--pages 3-4` يقرأ نطاقاً فقط |
 | ✍️ | **الترجمة النصية**: SRT ↔ VTT ↔ ASS، تفريغ صوتي محلي عبر whisper.cpp |
 | 🔐 | **الخصوصية**: لا رفع، لا تتبّع، إزالة بيانات GPS والبيانات الوصفية اختيارياً |
 | 🧹 | **الحذف الآمن**: Shredder بمرور واحد أو عدة مرورات للملفات الحساسة |
@@ -74,7 +75,9 @@ curl -fsSL https://raw.githubusercontent.com/zeiad6/zeidexfileconventer/main/pac
 
 كل حزمة مكتفية: FFmpeg وFFprobe و7-Zip وPandoc وrhwp وqpdf وGhostscript مضمّنة داخلها، ويستخدم تحويل الصور FFmpeg المضمّن تلقائياً عند غياب libvips. توزيعات musl مثل Alpine تبني من المصدر.
 
-للتحقّق من أي تنزيل: ضع `SHA256SUMS-<النظام>.txt` بجانب الحزمة ثم `sha256sum -c` (وعلى macOS: `shasum -a 256 -c`). الأسطر تحمل اسم الملف نفسه الذي يخدمه GitHub، فتظهر `OK` عند سلامة التنزيل.
+مسارات PDF → DOCX/PPTX وكل تحويلات Office تحتاج LibreOffice بالمكوّن المطابق: حزمة Windows تحمله كاملاً، وعلى لينكس/ماك يُثبَّت من لوحة المحرّكات. عند غيابه يفشل الطلب برسالة `office_component_missing` تسمّي المكوّن الناقص، لا برسالة عامة. وPDF → XLSX مرفوض عمداً في كل الأنظمة: LibreOffice يسجّل `writer_pdf_import` و`impress_pdf_import` و`draw_pdf_import` ولا يسجّل `calc_pdf_import`، فلا يوجد ما يحوّل PDF إلى جدول.
+
+للتحقّق من أي تنزيل: ضع `SHA256SUMS-<النظام>.txt` بجانب الحزمة ثم `sha256sum -c` (وعلى macOS: `shasum -a 256 -c`)، أو استخدم `bash packaging/verify-checksums.sh SHA256SUMS-linux-x64.txt .` للتحقّق من مجلد كامل. الأسطر تحمل اسم الملف نفسه الذي يخدمه GitHub (النقاط بدل المسافات)، فتظهر `OK` عند سلامة التنزيل. ويرفض السكربت أي ملف ناقص أو معدّل ويخرج بالرمز 1.
 
 > تستخدم حزم AppImage الآن وقت تشغيل Type-2 ثابتاً، فتعمل مباشرة على التوزيعات الحديثة (Ubuntu 22.04+ وFedora 36+) دون الحاجة إلى تثبيت `libfuse2` يدوياً.
 
@@ -136,10 +139,20 @@ npm test
 npx tsc --noEmit
 cd ..
 
-# اختبارات تطبيق أندرويد
+# اختبارات تطبيق أندرويد وفحص lint وبناء APK تجريبي
 cd android
-gradle :app:testDebugUnitTest
+./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon
 ```
+
+### 4) اختبار التثبيت والتشغيل على Windows
+
+بناء الحزمة على لينكس يثبت أنها تُجمَّع وتُحزَّم، ولا يثبت أنها تُثبَّت أو تعمل. على جهاز Windows حقيقي:
+
+```powershell
+pwsh packaging/windows/smoke-install.ps1 -Setup "app/src-tauri/target/release/bundle/nsis/Zeidex Convert_0.3.5_x64-setup.exe"
+```
+
+يثبّت الحزمة بصمت، ويتحقّق من وجود التطبيق ومن فكّ `engines.7z` أثناء التثبيت، ويشغّل `ffmpeg.exe` المضمّن ويقرأ إصداره (وجود الملف ليس دليلاً على أنه يعمل)، ثم يفتح التطبيق وينتظر أول نافذة، ويغلقه، ويزيل التثبيت، ويفشل إن بقيت ملفات. أي خلل يخرج بالرمز 1 مع سطر `FAIL:`. وهذا هو نفس الاختبار الذي يشغّله `windows-install-smoke` في CI على حزمة الـ artifact نفسها.
 
 ## المعمار
 
@@ -155,10 +168,11 @@ packaging/       المحرّكات، حزم لينكس، Flatpak، سجل ال�
 
 ## الخصوصية
 
-- لا يفتح التطبيق أي اتصال شبكي إلا عند فحص التحديثات أو استخدام LocalDrop على شبكتك المحلية.
-- لا تحليلات ولا تتبّع ولا معرّفات.
+- لا يفتح التطبيق أي اتصال شبكي من تلقاء نفسه: لا فحص تحديثات، ولا تحليلات، ولا تتبّع، ولا معرّفات. الشبكة تُستخدم فقط في ثلاثة أفعال يطلبها المستخدم صراحةً: تثبيت محرك من لوحة المحرّكات، وإفلات رابط ملف من المتصفح ليُنزَّل، وLocalDrop على شبكتك المحلية.
 - إزالة EXIF/GPS خيار صريح في كل تحويل صور.
-- التحديثات تُقبل فقط إذا طابقت SHA-256 **وشهادة التوقيع** المثبّتة في التطبيق.
+- لا يوجد تحديث تلقائي في هذا البناء. تحقّق من أي تنزيل يدوي بمقارنته بـ SHA-256 المنشور في `SHA256SUMS-*.txt`. بيان الإصدارات يحمل حقلي `signature` و`signing_key_id`، لكن هذا البناء لا يتحقق من التوقيع — يتعامل معهما كبيانات تعريفية فقط ولا يقدّمهما كضمان أمني.
+
+- تحديثات أندرويد تُقبل فقط إذا طابق الملف SHA-256 **وشهادة توقيع APK** المثبّتة في التطبيق وفي النسخة الحالية. على سطح المكتب يتحقّق `zeidex-convert update --verify` من سلامة SHA-256 للبيان؛ والتحقق الرقمي Ed25519 يكون مفعّلاً بعد تثبيت مفتاح الإصدار العام في `RELEASE_SIGNING_KEYS`، وإلى حينها يُعرض بوضوح أنه **checksum-only** وليس توقيعاً من الناشر. التفاصيل في [`docs/AUDIT.md`](docs/AUDIT.md).
 
 ## المطوّر
 
@@ -204,7 +218,9 @@ On Windows the installer uses the WebView2 runtime that ships with Windows 11 an
 
 Every package is self-contained: FFmpeg, FFprobe, 7-Zip, Pandoc, rhwp, qpdf, Ghostscript, libvips, Tesseract (English + Arabic), qrencode, ExifTool, ZBar, whisper.cpp with its tiny model, Real-ESRGAN with its networks and rembg's U²-Net model travel inside it, and image conversion automatically falls back to the bundled FFmpeg when libvips is not installed. The Windows setup also carries LibreOffice and Calibre, so Word/Excel/PowerPoint and ebook conversions work on a machine that never installed either — that was the reported `LibreOffice not found` failure. They arrive as the official MSIs (356 MiB + 278 MiB), unpacked at build time and trimmed of UI-only payload — help pages, icon themes and all but the English and Arabic spelling dictionaries — which keeps the staged tree near 1 GB instead of 1.6 GB. Because NSIS cannot compile an installer whose data block passes 2 GB, the staged engines travel as one solid `engines.7z` beside the bundled `7z.exe`, and an install hook unpacks it into `engines/` before the setup finishes. On Linux and macOS those two stay an optional one-command install from the Engines panel, because their Unix archives are 300–400 MB and are not relocatable without a real install. The app never downloads anything by itself. The AppImage is built on Ubuntu 22.04, so it inherits glibc 2.35 and starts on Debian 12+, Ubuntu 22.04+, Fedora 36+, Mint 21+ and openSUSE 15.5+; musl distributions build from source.
 
-To verify a download, put `SHA256SUMS-<platform>.txt` beside the installer and run `sha256sum -c` (`shasum -a 256 -c` on macOS). Each line carries the same dotted name GitHub serves, so an intact download prints `OK`.
+To verify a download, put `SHA256SUMS-<platform>.txt` beside the installer and run `sha256sum -c` (`shasum -a 256 -c` on macOS), or point `bash packaging/verify-checksums.sh SHA256SUMS-linux-x64.txt .` at the whole directory. Each line carries the same dotted name GitHub serves, so an intact download prints `OK`; the script exits 1 on a missing or modified file.
+
+PDF → DOCX/PPTX and every office route need the matching LibreOffice component. The Windows setup carries a full LibreOffice; on Linux and macOS it is a one-command install from the Engines panel. When the component is absent the job fails with an `office_component_missing` diagnosis naming it, not a generic error. PDF → XLSX is deliberately absent on every platform: LibreOffice ships `writer_pdf_import`, `impress_pdf_import` and `draw_pdf_import`, but no `calc_pdf_import`, so there is nothing that could turn a PDF into a spreadsheet.
 
 ## Build
 
@@ -264,10 +280,42 @@ npm test
 npx tsc --noEmit
 cd ..
 
-# Android unit tests
+# Android unit tests, lint and debug APK
 cd android
-gradle :app:testDebugUnitTest
+./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon
 ```
+
+### 4) Verify the Windows install (real Windows only)
+
+Building the setup on Linux proves it compiles and packs; it does not prove it installs or runs. On a real Windows machine:
+
+```powershell
+pwsh packaging/windows/smoke-install.ps1 -Setup "app/src-tauri/target/release/bundle/nsis/Zeidex Convert_0.3.5_x64-setup.exe"
+```
+
+It installs silently, checks the app and the unpacked `engines.7z` are on disk, runs the bundled `ffmpeg.exe` and reads its version (a file on disk is not a working engine), starts the app and waits for its first window, stops it, uninstalls and fails if anything is left behind. Any failure exits 1 with a `FAIL:` line. CI's `windows-install-smoke` job runs the same script against the uploaded artifact.
+
+## Update verification
+
+Updates are described by one strict v1 manifest (`packaging/updates/manifest.json`):
+
+```bash
+# List packages, versions, digests and signature status
+cargo run -p zeidex-cli -- update
+
+# Verify a downloaded package against a manifest (match by file name or pass --id <id>)
+cargo run -p zeidex-cli -- update --manifest packaging/updates/manifest.json --verify path/to/zeidex-convert.apk
+```
+
+The command checks the manifest schema, HTTPS URLs, package id uniqueness and 64-hex digests. A
+SHA-256 digest detects corruption but does not prove who wrote the manifest, so each entry is
+reported as `checksum-only (no publisher signature)` until a real offline Ed25519 release public
+key is pinned in `RELEASE_SIGNING_KEYS` (`crates/core/src/update.rs`); signed entries are verified
+against that pinned key. The Android updater verifies SHA-256 and requires the downloaded APK's
+signing certificate to match both the compiled official certificate pin and the installed app's
+certificate before allowing installation. The primary `zeidexsoft.com` manifest path still needs
+hosting that serves JSON instead of the site's SPA shell; clients detect the non-JSON response and
+fall back to the raw GitHub manifest.
 
 ## Why it exists
 
@@ -278,7 +326,8 @@ It is a clean-room rebuild of the idea behind Tangerine File Converter — a mac
 - **The wheel** — drop a file on 40+ format targets without opening the app; the ring appears while Shift is held.
 - **Images** — JPEG, PNG, WebP, AVIF, HEIC, TIFF, GIF, BMP, SVG, ICO and PDF, with aspect crops, resolution presets and lossless EXIF removal.
 - **Video and audio** — MP4, MKV, WebM, MOV, AVI, GIF, MP3, M4A, WAV; compress, trim, speed, rotate, join.
-- **Documents** — PDF ↔ DOCX, PDF → images, merge/split/reorder/rotate PDFs, Markdown, HTML, EPUB and DOCX through Pandoc.
+- **Documents** — DOCX/ODT → PDF and PDF → DOCX, PDF → images, merge/split/reorder/rotate PDFs, plus Markdown, HTML, EPUB and DOCX through Pandoc. PDF ↔ Office routes need a full LibreOffice with the matching component (Writer/Impress); **PDF → XLSX is not offered** — LibreOffice registers no Calc PDF-import filter, so the request is refused with a clear message instead of writing a mislabeled file.
+- **OCR** — a scanned PDF (or a single image) becomes a searchable PDF, text, Markdown or JSON in Arabic and English, page by page: a page that already carries a text layer is copied instead of recognised again, a page that fails stays blank instead of failing the document, and `--pages 3-4` reads a window.
 - **Subtitles** — SRT ↔ VTT ↔ ASS, plus local transcription with whisper.cpp.
 - **Privacy** — no uploads, no telemetry, optional GPS and metadata stripping.
 - **Shredder** — single or multi-pass secure delete.

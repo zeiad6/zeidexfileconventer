@@ -110,6 +110,34 @@ if (!window.matchMedia) {
   });
 }
 
+// Node 26 exposes an experimental global `localStorage` that is inert without
+// `--localstorage-file`, and in some jsdom/Vitest combinations it shadows the jsdom Storage
+// object. The app only needs the standard Storage contract, so fall back to a real in-memory
+// implementation instead of letting every test fail in beforeEach on an opaque origin.
+function memoryStorage(): Storage {
+  let data = new Map<string, string>();
+  return {
+    get length() {
+      return data.size;
+    },
+    clear: () => {
+      data = new Map();
+    },
+    getItem: (key) => (data.has(String(key)) ? data.get(String(key))! : null),
+    key: (index) => Array.from(data.keys())[index] ?? null,
+    removeItem: (key) => {
+      data.delete(String(key));
+    },
+    setItem: (key, value) => {
+      data.set(String(key), String(value));
+    },
+  };
+}
+
+if (!window.localStorage) {
+  Object.defineProperty(window, 'localStorage', { configurable: true, value: memoryStorage() });
+}
+
 beforeEach(() => {
   window.localStorage.clear();
   document.documentElement.dir = 'ltr';

@@ -26,7 +26,7 @@ USAGE:
   zeidex-convert integrate                          add "Open with Zeidex" to the file manager
   zeidex-convert shred --yes <files...>             overwrite 3 times, then delete (cannot be undone;
                                                     SSDs and phones may keep old copies elsewhere)
-  zeidex-convert update                             check official packages and verify signatures (zeidexsoft.com)
+  zeidex-convert update                             list the packages in the bundled release manifest (no download)
 
 EXAMPLES:
   zeidex-convert convert --to webp *.png --quality 85
@@ -48,7 +48,10 @@ OPTIONS:
 "#;
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `args()` panics on any argument that is not UTF-8, and on Unix a file name is arbitrary
+    // bytes: a legacy Latin-1 name would crash the CLI before it could even report an error.
+    // Keep the OS strings and only insist on UTF-8 for options and operation ids.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     match real_main(&args) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
@@ -59,29 +62,40 @@ fn main() -> ExitCode {
     }
 }
 
+/// One argument as text, for the places that need an option value or an operation id.
+fn text(a: &std::ffi::OsStr) -> Result<&str, Error> {
+    a.to_str().ok_or_else(|| Error::BadOption(format!("`{}` is not valid UTF-8", a.to_string_lossy())))
+}
+
 /// Splits `--key value` pairs from positional file arguments.
-fn split_args(args: &[String]) -> Result<(HashMap<String, String>, Vec<PathBuf>), Error> {
+fn split_args(args: &[std::ffi::OsString]) -> Result<(HashMap<String, String>, Vec<PathBuf>), Error> {
     let (mut opts, mut files) = (HashMap::new(), Vec::new());
     let mut it = args.iter();
+    let mut only_files = false;
     while let Some(a) = it.next() {
-        if a == "--" {
-            files.extend(it.by_ref().map(PathBuf::from));
-        } else if let Some(key) = a.strip_prefix("--") {
-            let val = it.next().ok_or_else(|| Error::BadOption(format!("--{key} needs a value")))?;
-            opts.insert(key.to_string(), val.clone());
-        } else {
+        if only_files {
             files.push(PathBuf::from(a));
+            continue;
+        }
+        match a.to_str() {
+            Some("--") => only_files = true,
+            Some(flag) if flag.starts_with("--") => {
+                let key = &flag[2..];
+                let val = it.next().ok_or_else(|| Error::BadOption(format!("--{key} needs a value")))?;
+                opts.insert(key.to_string(), text(val)?.to_string());
+            }
+            _ => files.push(PathBuf::from(a)),
         }
     }
     Ok((opts, files))
 }
 
-fn real_main(args: &[String]) -> Result<bool, Error> {
+fn real_main(args: &[std::ffi::OsString]) -> Result<bool, Error> {
     let Some((cmd, rest)) = args.split_first() else {
         print!("{}", USAGE.trim_start());
         return Ok(true);
     };
-    match cmd.as_str() {
+    match cmd.to_str().unwrap_or_default() {
         "targets" => {
             let (_, files) = split_args(rest)?;
             let cat = common_category(&files);
@@ -99,6 +113,7 @@ fn real_main(args: &[String]) -> Result<bool, Error> {
         }
         "recipe" => {
             let (spec, rest) = rest.split_first().ok_or_else(|| Error::BadOption("recipe steps required".into()))?;
+            let spec = text(spec)?;
             let (opts, files) = split_args(rest)?;
             run(&Op::Recipe(zeidex_core::ops::parse_recipe(spec)?), &files, &opts)
         }
@@ -112,6 +127,7 @@ fn real_main(args: &[String]) -> Result<bool, Error> {
         }
         "tool" => {
             let (id, rest) = rest.split_first().ok_or_else(|| Error::BadOption("tool id required".into()))?;
+            let id = text(id)?;
             let (opts, files) = split_args(rest)?;
             let op = Op::parse(id, &opts)?;
             if runner::is_text_tool(&op) {
@@ -125,7 +141,8 @@ fn real_main(args: &[String]) -> Result<bool, Error> {
             Ok(true)
         }
         "qr-make" => {
-            let (text, rest) = rest.split_first().ok_or_else(|| Error::BadOption("text required".into()))?;
+            let (text_arg, rest) = rest.split_first().ok_or_else(|| Error::BadOption("text required".into()))?;
+            let qr_text = text(text_arg)?;
             let (opts, _) = split_args(rest)?;
             let out = PathBuf::from(opts.get("out").map_or("qr.png", String::as_str));
             let out = zeidex_core::tools::normalize_engine_path(&std::path::absolute(&out)?);
@@ -134,7 +151,7 @@ fn real_main(args: &[String]) -> Result<bool, Error> {
                 .args(["-s", "10", "-m", "2", "-l", "M", "-o"])
                 .arg(&staged)
                 .arg("--")
-                .arg(text)
+                .arg(qr_text)
                 .status()?
                 .success();
             let out = if ok { runner::commit_new(&staged, &out).map(Some) } else { Ok(None) };
@@ -164,7 +181,7 @@ fn real_main(args: &[String]) -> Result<bool, Error> {
             Ok(true)
         }
         "doctor" => {
-            let verify = rest.iter().any(|a| a == "--verify");
+            let verify = rest.iter().any(|a| a.to_str() == Some("--verify"));
             let mut all = true;
             println!("profile: {}", zeidex_core::tools::build_profile());
             if verify {
@@ -216,14 +233,16 @@ fn real_main(args: &[String]) -> Result<bool, Error> {
             let manifest_str = std::fs::read_to_string("packaging/updates/manifest.json")
                 .unwrap_or_else(|_| include_str!("../../../packaging/updates/manifest.json").to_string());
             let pkgs = zeidex_core::update::parse_manifest(&manifest_str);
-            println!("Zeidex Official Packages & Cryptographic Signatures (zeidexsoft.com):");
+            println!("Bundled release manifest (zeidexsoft.com); nothing is downloaded from this command:");
             println!("{:-<76}", "");
             for p in &pkgs {
                 println!("• Package:   {} [{}]", p.name, p.platform);
                 println!("  Version:   v{} (Code: {})", p.version, p.version_code);
                 println!("  SHA-256:   {}", p.sha256);
                 if !p.signature.is_empty() {
-                    println!("  Signature: {} ({})", p.signature, p.signing_key_id);
+                    // Printed for release tooling only: this build has no verifier for it and
+                    // saying "signature" without that caveat reads as a security guarantee.
+                    println!("  Signature: {} ({}) — informational, not verified here", p.signature, p.signing_key_id);
                 }
                 println!("  URL:       {}", p.url);
                 println!("{:-<76}", "");
@@ -231,8 +250,15 @@ fn real_main(args: &[String]) -> Result<bool, Error> {
             Ok(true)
         }
         "shred" => {
-            let (flags, files): (Vec<&String>, Vec<&String>) = rest.iter().partition(|a| a.starts_with("--"));
-            if let Some(f) = flags.iter().find(|f| f.as_str() != "--yes") {
+            let mut flags: Vec<&str> = Vec::new();
+            let mut files: Vec<&std::ffi::OsString> = Vec::new();
+            for a in rest {
+                match a.to_str() {
+                    Some(flag) if flag.starts_with("--") => flags.push(flag),
+                    _ => files.push(a),
+                }
+            }
+            if let Some(f) = flags.iter().find(|f| **f != "--yes") {
                 return Err(Error::BadOption(format!("unknown option {f}")));
             }
             if files.is_empty() {
@@ -305,7 +331,7 @@ fn run(op: &Op, files: &[PathBuf], opts: &HashMap<String, String>) -> Result<boo
     // With parallel units, per-file progress lines would interleave: show it only for one file.
     let live = tty && (jobs == 1 || files.len() == 1 || op.is_multi());
     let results = runner::run_with(op, files, jobs, |e| match e {
-        Event::Start { index, total, file } if live => eprint!("[{}/{}] {file} ", index + 1, total),
+        Event::Start { index, total, file, .. } if live => eprint!("[{}/{}] {file} ", index + 1, total),
         Event::Start { .. } => {}
         Event::Progress { fraction, .. } if live => {
             eprint!("\r\x1b[2K  {:>3}%", (fraction * 100.0) as u32);

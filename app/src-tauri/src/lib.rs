@@ -159,9 +159,9 @@ const ACTIONS: [(&str, &str, &str); 12] = [
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum JobEvent {
-    Start { job: u64, index: usize, total: usize, file: String, title: String },
+    Start { job: u64, index: usize, total: usize, file: String, title: String, bytes: u64 },
     Progress { job: u64, index: usize, fraction: f32 },
-    Done { job: u64, index: usize, output: String },
+    Done { job: u64, index: usize, output: String, bytes: u64 },
     Failed { job: u64, index: usize, error: String },
     Paused { job: u64 },
     Resumed { job: u64 },
@@ -223,6 +223,8 @@ static REVEAL: AtomicBool = AtomicBool::new(true);
 /// Files handed over by `--open` before the home window was ready to receive them.
 static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static ACTIVE_JOBS: Mutex<Option<HashMap<u64, Arc<JobControl>>>> = Mutex::new(None);
+/// The request behind each job, so a failed row can be retried without the UI re-sending it.
+static LAST_JOBS: Mutex<Option<HashMap<u64, (Op, Vec<PathBuf>, String)>>> = Mutex::new(None);
 
 fn job_registry() -> &'static Mutex<Option<HashMap<u64, Arc<JobControl>>>> {
     &ACTIVE_JOBS
@@ -453,6 +455,10 @@ fn spawn_job(app: AppHandle, op: Op, paths: Vec<PathBuf>, title: String, cleanup
         let mut reg = job_registry().lock().unwrap_or_else(|e| e.into_inner());
         reg.get_or_insert_with(HashMap::new).insert(job, control.clone());
     }
+    {
+        let mut last = LAST_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        last.get_or_insert_with(HashMap::new).insert(job, (op.clone(), paths.clone(), title.clone()));
+    }
     show(&app, "jobs");
     std::thread::spawn(move || {
         let results = runner::run_with_control(&op, &paths, runner::default_parallelism(), control, |e| {
@@ -474,6 +480,22 @@ fn spawn_job(app: AppHandle, op: Op, paths: Vec<PathBuf>, title: String, cleanup
         }
     });
     job
+}
+
+/// Re-runs a finished or failed job with the same operation and files. Returns the new job id;
+/// the caller keeps the old row and appends the new one, so the history is not rewritten.
+#[tauri::command]
+fn retry_job(app: AppHandle, job: u64) -> Result<u64, String> {
+    let (op, paths, title) = LAST_JOBS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&job).cloned())
+        .ok_or_else(|| "this job is no longer known; start it again from the home screen".to_string())?;
+    if paths.iter().any(|p| !p.exists()) {
+        return Err("a source file has moved or been deleted since this job ran".into());
+    }
+    Ok(spawn_job(app, op, paths, title, None))
 }
 
 #[tauri::command]
@@ -522,7 +544,17 @@ fn cancel_all_jobs(app: AppHandle) {
 #[tauri::command]
 fn open_output_folder(path: String) -> Result<(), String> {
     let p = Path::new(&path);
-    let dir = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
+    if !p.is_absolute() {
+        return Err("the folder path is not absolute".into());
+    }
+    if !p.exists() {
+        return Err("that folder no longer exists".into());
+    }
+    let dir = if p.is_dir() {
+        p
+    } else {
+        p.parent().filter(|d| !d.as_os_str().is_empty()).ok_or("that file has no parent folder")?
+    };
     #[cfg(target_os = "windows")]
     {
         std::process::Command::new("explorer").arg(dir).spawn().map_err(|e| e.to_string())?;
@@ -564,9 +596,13 @@ fn import_recipes(json: String) -> Result<Vec<Recipe>, String> {
 
 fn job_event(job: u64, title: &str, e: Event) -> JobEvent {
     match e {
-        Event::Start { index, total, file } => JobEvent::Start { job, index, total, file, title: title.to_string() },
+        Event::Start { index, total, file, bytes } => {
+            JobEvent::Start { job, index, total, file, title: title.to_string(), bytes }
+        }
         Event::Progress { index, fraction } => JobEvent::Progress { job, index, fraction },
-        Event::Done { index, output } => JobEvent::Done { job, index, output: output.to_string_lossy().into_owned() },
+        Event::Done { index, output, bytes } => {
+            JobEvent::Done { job, index, output: output.to_string_lossy().into_owned(), bytes }
+        }
         Event::Failed { index, error, .. } => JobEvent::Failed { job, index, error },
     }
 }
@@ -1536,47 +1572,199 @@ fn integrate_shell() -> Result<Vec<String>, String> {
 
 #[tauri::command]
 fn open_url(url: String) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd").args(["/c", "start", "", &url]).spawn().map_err(|e| e.to_string())?;
+    // The link comes from the front end, so treat it as untrusted: a bare `cmd /c start <url>`
+    // (the old Windows path) executes anything after an `&` as a second command. Restrict the
+    // scheme to what the UI actually opens, refuse control characters, and hand the URL to the
+    // shell's own protocol handler, which never parses it as a command line.
+    const ALLOWED: [&str; 3] = ["http://", "https://", "mailto:"];
+    if !ALLOWED.iter().any(|prefix| url.starts_with(prefix)) {
+        return Err("only http, https and mailto links can be opened".into());
     }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open").arg(&url).spawn().map_err(|e| e.to_string())?;
+    if url.chars().any(|c| c.is_control() || c == '"') {
+        return Err("the link contains characters a browser would not accept".into());
     }
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open").arg(&url).spawn().map_err(|e| e.to_string())?;
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    {
-        let _ = url;
+    open_external(&url)
+}
+
+#[cfg(windows)]
+fn open_external(url: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide = |s: &str| -> Vec<u16> { std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect() };
+    let (verb, file) = (wide("open"), wide(url));
+    // ShellExecuteW resolves the URL's protocol handler directly; there is no console in the
+    // middle, so `&`, `|` and `^` are ordinary characters.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (result as isize) <= 32 {
+        return Err(format!("the system could not open the link (code {})", result as isize));
     }
     Ok(())
 }
 
-#[tauri::command]
-fn download_dragged_url(url: String) -> Result<String, String> {
+#[cfg(target_os = "macos")]
+fn open_external(url: &str) -> Result<(), String> {
+    std::process::Command::new("open").arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn open_external(url: &str) -> Result<(), String> {
+    std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn open_external(url: &str) -> Result<(), String> {
+    let _ = url;
+    Err("opening links is not supported on this platform".into())
+}
+
+/// Extensions the browser-drag handoff accepts. A URL whose file name has no known extension is
+/// refused: without one the rest of the app cannot classify the file, so saving it would only
+/// hand the user an unopenable blob.
+const DROP_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "heic", "avif", "svg", "ico", "jxl", "jp2", "ppm",
+    "tga", "psd", "mp4", "mov", "m4v", "mkv", "webm", "avi", "wmv", "mpg", "3gp", "ts", "ogv", "mp3", "m4a", "aac",
+    "wav", "flac", "ogg", "opus", "aiff", "wma", "ac3", "amr", "pdf", "docx", "doc", "odt", "rtf", "pages", "md",
+    "txt", "html", "rst", "tex", "org", "adoc", "typ", "pptx", "ppt", "odp", "key", "xlsx", "xls", "ods", "csv", "tsv",
+    "numbers", "epub", "mobi", "azw3", "fb2", "srt", "vtt", "ass", "ssa", "smi", "lrc", "zip", "tar", "gz", "7z",
+    "rar", "bz2", "xz", "tgz", "tbz2", "txz", "cab", "iso", "deb", "rpm",
+];
+
+/// Largest file a browser drag may fetch. A dropped link is untrusted input; without a cap a
+/// hostile page can fill the user's disk while the app is only trying to preview a file.
+const MAX_DROP_BYTES: u64 = 512 * 1024 * 1024;
+
+fn drag_extension(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit('/').next().unwrap_or("");
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    DROP_EXTS.contains(&ext.as_str()).then_some(ext)
+}
+
+fn download_dragged_url_blocking(url: String) -> Result<String, String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("invalid URL".into());
     }
-    let file_name = url.rsplit('/').next().unwrap_or("download").split('?').next().unwrap_or("download");
-    let ext = file_name.rsplit_once('.').map(|(_, e)| e).unwrap_or("png");
+    if url.len() > 8 * 1024 {
+        return Err("the link is too long".into());
+    }
+    let ext = drag_extension(&url).ok_or("the link does not name a supported file type")?;
     let tmp_dir = std::env::temp_dir().join("zeidex_browser_drag");
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let target = tmp_dir.join(format!(
-        "dragged_{}.{ext}",
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
-    ));
-    let status = std::process::Command::new("curl")
-        .args(["-fsSL", &url, "-o"])
-        .arg(&target)
-        .status()
-        .map_err(|e| format!("curl execution failed: {e}"))?;
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("cannot create the download folder: {e}"))?;
+
+    // `create_new` never follows a file or symlink someone else put at this name.
+    let (target, file) = loop {
+        let stamp =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let candidate = tmp_dir.join(format!("dragged_{stamp}.{ext}"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create the download: {e}")),
+        }
+    };
+
+    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut cmd = std::process::Command::new(curl);
+    cmd.args([
+        "-fsSL",
+        "--max-time",
+        "600",
+        "--max-redirs",
+        "5",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--",
+        &url,
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&target);
+            return Err(format!("cannot start {curl}: {e}"));
+        }
+    };
+
+    let mut out = child.stdout.take().ok_or("no download stream")?;
+    let mut failure: Option<String> = None;
+    {
+        use std::io::{Read, Write};
+        let mut sink = std::io::BufWriter::new(file);
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            match out.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n as u64;
+                    if total > MAX_DROP_BYTES {
+                        failure = Some("the download is larger than 512 MB".into());
+                        break;
+                    }
+                    if let Err(e) = sink.write_all(&buf[..n]) {
+                        failure = Some(format!("cannot save the download: {e}"));
+                        break;
+                    }
+                }
+                Err(e) => {
+                    failure = Some(format!("download interrupted: {e}"));
+                    break;
+                }
+            }
+        }
+        if failure.is_none() {
+            if let Err(e) = sink.flush() {
+                failure = Some(format!("cannot save the download: {e}"));
+            }
+        }
+    }
+    drop(out);
+    if let Some(message) = failure {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&target);
+        return Err(message);
+    }
+    let status = child.wait().map_err(|e| format!("download failed: {e}"))?;
+    let stderr = child.stderr.take().map(|mut s| {
+        use std::io::Read;
+        let mut text = String::new();
+        let _ = s.read_to_string(&mut text);
+        text
+    });
     if !status.success() {
-        return Err("download failed".into());
+        let _ = std::fs::remove_file(&target);
+        let detail = stderr.unwrap_or_default().trim().to_string();
+        return Err(if detail.is_empty() { format!("download failed ({status})") } else { detail });
     }
     Ok(target.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn download_dragged_url(url: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || download_dragged_url_blocking(url))
+        .await
+        .map_err(|e| format!("download task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1666,6 +1854,7 @@ pub fn run() {
             wheel_at_shelf,
             wheel_state,
             reveal,
+            retry_job,
             pause_job,
             resume_job,
             cancel_job,
@@ -1851,7 +2040,9 @@ pub fn run() {
             }
 
             hook::start(handle.clone(), open_selection);
-            let args: Vec<String> = std::env::args().collect();
+            // `args()` panics when the platform hands over a name that is not UTF-8; the
+            // single-instance callback is String-typed anyway, so convert here, once.
+            let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
             let cwd = std::env::current_dir().unwrap_or_default();
             open_args(&handle, &args, &cwd);
             Ok(())
@@ -1866,6 +2057,7 @@ pub fn run() {
 /// silently does nothing in a packaged build. These tests fail when one is dropped.
 #[cfg(test)]
 mod capability_tests {
+    use super::*;
     use std::collections::BTreeSet;
 
     const CAPABILITY: &str = include_str!("../capabilities/default.json");
@@ -1918,5 +2110,31 @@ mod capability_tests {
             "capabilities/default.json does not apply to the `home` window, so its title-bar \
              permissions are never used; windows = {windows:?}"
         );
+    }
+
+    #[test]
+    fn browser_drag_only_accepts_known_extensions() {
+        assert_eq!(drag_extension("https://e.com/a/B.PNG?x=1").as_deref(), Some("png"));
+        assert_eq!(drag_extension("https://e.com/a.tar.gz").as_deref(), Some("gz"));
+        assert_eq!(drag_extension("https://e.com/a").as_deref(), None);
+        assert_eq!(drag_extension("https://e.com/a.exe").as_deref(), None);
+        // Percent-encoded separators never become a path: the extension is just not known.
+        assert_eq!(drag_extension("https://e.com/a.%2E%2E%2Fb").as_deref(), None);
+        assert_eq!(drag_extension("https://e.com/..").as_deref(), None);
+        assert_eq!(drag_extension("https://e.com/a.pdf#page=2").as_deref(), Some("pdf"));
+    }
+
+    #[test]
+    fn drag_downloads_reject_bad_schemes_and_types_before_spawning_curl() {
+        assert!(download_dragged_url_blocking("file:///etc/passwd".into()).is_err());
+        assert!(download_dragged_url_blocking("https://e.com/a.exe".into()).is_err());
+        assert!(download_dragged_url_blocking("https://e.com/no-extension".into()).is_err());
+    }
+
+    #[test]
+    fn folder_actions_refuse_bad_paths_before_launching_anything() {
+        assert!(open_output_folder("relative/dir".into()).is_err());
+        let missing = std::env::temp_dir().join("zeidex-open-folder-does-not-exist");
+        assert!(open_output_folder(missing.to_string_lossy().into_owned()).is_err());
     }
 }

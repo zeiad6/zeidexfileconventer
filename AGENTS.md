@@ -14,14 +14,15 @@ Calibre, Tesseract, whisper.cpp, Real-ESRGAN, ZBar, qrencode, ExifTool, rhwp).
 
 | Path | What lives there |
 |------|------------------|
-| `crates/core` | Format registry, `Op` model, job planning, engine runner. **Zero dependencies**, builds and tests offline. |
-| `crates/cli` | `zeidex-cli`: `convert`, `describe`, `doctor`, `tool` subcommands. |
+| `crates/core` | Format registry, `Op` model, job planning, engine runner, strict update-manifest parser and std-only Ed25519 verifier (`update.rs`, `ed25519.rs`). **Zero dependencies**, builds and tests offline. |
+| `crates/cli` | Package `zeidex-cli`; the binary it builds is **`zeidex-convert`** (`target/debug/zeidex-convert`), with `targets`, `convert`, `recipe`, `watch`, `tool`, `info`, `qr-make`, `tools`, `doctor`, `update`, `shred` and `integrate` subcommands. |
 | `crates/localdrop` | Encrypted local file handoff to a phone. Own workspace (see below). |
-| `app/` | Vite + React + TypeScript UI (`src/wheel`, `src/shelf`, `src/home`, `src/editor`, `src/jobs`), vitest suites under `test/`. |
-| `app/src-tauri` | The Tauri shell: commands (`describe`, `convert`, `doctor`, `install_engine`, drag hook), window setup. **Own workspace.** |
+| `app/` | Vite + React + TypeScript UI (`src/wheel`, `src/shelf`, `src/home`, `src/editor`, `src/jobs`), vitest suites under `test/`. `src/styles.css` holds the copy-any-ui-generated tokens plus the app's derived tokens. |
+| `app/src-tauri` | The Tauri shell: commands (`describe`, `convert`, `doctor`, `install_engine`, drag hook), hardened on-demand engine downloader (`engine_manager.rs`), window setup. **Own workspace.** |
 | `packaging/` | `fetch-engines.sh` (macOS/Linux) and `fetch-engines.ps1` (Windows) stage engines into `app/src-tauri/engines/`; `engines.json` pins every URL, version, size and SHA-256. `make-icons.py` renders all app icons and the NSIS artwork from `app/src-tauri/icons/icon.svg`. |
 | `android/` | Git submodule (separate repository). Leave the pointer alone unless the task is Android. |
 | `docs/AUDIT.md`, `specs/` | Design and audit notes that explain why engines are bundled or optional. |
+| `BRAND.md`, `DESIGN.md` | Brand brief and copy-any-ui design tokens for the "Zeidex Workbench" UI (see UI design system below). |
 
 Two workspaces by design: the root `[workspace]` is `crates/core` + `crates/cli` (no
 dependencies, so they compile offline); `app/src-tauri` and `crates/localdrop` are separate
@@ -36,13 +37,26 @@ cover them.
 | `rustfmt --check --edition 2021 --config-path rustfmt.toml app/src-tauri/src/*.rs app/src-tauri/build.rs` | Formatting for the app crate (not in the root workspace) |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lints, warnings are errors |
 | `cargo test --workspace` | Core + CLI tests |
-| `cargo check --manifest-path app/src-tauri/Cargo.toml` | Compile the Tauri shell |
-| `cargo test --manifest-path app/src-tauri/Cargo.toml` | App-crate tests |
+| `cargo test --manifest-path crates/localdrop/Cargo.toml` | LocalDrop tests (own workspace) |
+| `cargo check --manifest-path app/src-tauri/Cargo.toml` | Compile the Tauri shell (needs a C compiler for `ring`) |
+| `cargo test --manifest-path app/src-tauri/Cargo.toml` | App-crate tests (same C toolchain requirement) |
 | `cd app && npx tsc --noEmit` | Type check the UI |
 | `cd app && npx vitest run` | UI tests (~70 s; the wheel suite waits out a real 3.4 s idle timer) |
 | `cd app && npm run build` | `tsc --noEmit` then `vite build` |
+| `npx copy-any-ui lint ./DESIGN.md` | Validate the design tokens (18 expected extension/unused-alias warnings, 0 errors) |
+| `npx copy-any-ui apply ..\DESIGN.md --cwd app --css src/styles.css` | Regenerate the token/type/motion/font block in `app/src/styles.css` from `DESIGN.md`; add `--dry-run` to preview and `--no-install` to skip installing Fontsource packages |
+| `cd android && ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon` | Android unit tests, lint and debug APK (JDK 17, Android SDK 35, build-tools 35.0.0) |
 | `bash packaging/fetch-engines.sh` | Stage Unix engines (set `ZEIDEX_ENGINE_COMPONENTS` to fetch a subset) |
+| `bash packaging/verify-checksums.sh SHA256SUMS-<platform>.txt DIR` | Re-hash the files a sums file names (served names, dots instead of spaces) |
+| `pwsh packaging/windows/smoke-install.ps1 -Setup <setup.exe>` | On real Windows: install silently, run a bundled engine, launch and wait for a window, uninstall, check for leftovers |
 | `python3 packaging/make-icons.py` | Re-render every app icon (PNG/ICO/ICNS) and the NSIS header/sidebar from `app/src-tauri/icons/icon.svg`, using the `icon-small.svg` optical variant for 16–24 px; needs `rsvg-convert` |
+
+On a Windows host without MSVC, the app crate checks work with the public llvm-mingw
+toolchain: put its `bin` on `PATH`, set `CC=x86_64-w64-mingw32-clang.exe`, `AR=ar.exe`,
+`CXX=x86_64-w64-mingw32-clang++.exe` and `RUSTFLAGS='-C linker=rust-lld'`. `build.rs`
+links the Common-Controls resource into test targets too, so `cargo test --manifest-path
+app/src-tauri/Cargo.toml` runs on Windows (5 tests). GUI launch and installers still need
+Windows CI or real hardware.
 
 ### Building the Windows installer from Linux
 
@@ -71,8 +85,12 @@ archive beside it for `windows/hooks.nsh`. `packaging/fetch-engines.sh` then has
 to restore the Unix tree, because both share `app/src-tauri/engines/`.
 
 CI (`.github/workflows/build.yml`) runs fmt, clippy, `cargo test --workspace`, the app crate
-checks, `tsc`, vitest and the bundles on `ubuntu-24.04` + `windows-latest`. Keep a change green
-against those steps before calling it done.
+checks, `tsc`, vitest, `cargo-audit` over all three lockfiles and `npm audit`, then the bundles
+on `ubuntu-24.04`, `windows-latest` and both macOS runners. A package artifact upload fails the
+run when the file is missing (no `continue-on-error`), the sums are re-verified against the
+names GitHub serves, and `windows-install-smoke` installs the uploaded setup, launches it and
+uninstalls it on a real Windows runner. Keep a change green against those steps before calling
+it done. A cross build from Linux still proves only that it compiles and packs.
 
 ## How conversion works
 
@@ -91,6 +109,26 @@ Adding an operation means touching all five: a format or `Op` variant, a `ToolDe
 entry in `packaging/engines.json` with a verified SHA-256 and a block in both fetch scripts, or
 `crates/core/tests/bundle.rs` fails.
 
+## Update rules
+
+- `packaging/updates/manifest.json` is the single registry; `android/updates/manifest.json`
+  must stay byte-for-byte identical. Schema is strict v1: only allowlisted keys, HTTPS URLs
+  without userinfo/control characters, unique package ids, 64-hex `sha256`, and either both or
+  neither of `signing_key_id` + 128-hex Ed25519 `signature`. Old object-shaped `packages`
+  layouts and unknown keys are rejected by both `crates/core/src/update.rs` and Android's
+  `UpdateChecker.parseManifest`.
+- A SHA-256 digest is **not** a publisher signature. Desktop authenticity is an Ed25519
+  signature over `zeidex-update-package-v1` canonical JSON checked against
+  `RELEASE_SIGNING_KEYS` in `crates/core/src/update.rs`; that list stays empty until a real
+  offline release key exists, and the CLI honestly reports `checksum-only (no publisher
+  signature)`. Never invent a key, signature, certificate pin or digest.
+- Android additionally pins `OFFICIAL_CERT_SHA256` in `UpdateChecker.kt`. It accepts an APK
+  only when the archive signer matches both the pinned official certificate and the installed
+  app certificate; missing/different pins fail closed.
+- Releases must actually be published at the manifest URLs. The marketing site currently
+  returns its SPA HTML for `/updates/manifest.json`; clients detect the non-JSON body and fall
+  back to the raw GitHub manifest.
+
 ## Engine rules
 
 - `app/src-tauri/engines/` is generated and gitignored; never commit engine binaries.
@@ -105,8 +143,41 @@ entry in `packaging/engines.json` with a verified SHA-256 and a block in both fe
   `ZEIDEX_PACK_ENGINES=1` (CI sets it; a plain run stays loose for `tauri dev`). NSIS cannot map
   a data block past 2 GB, and `app/src-tauri/windows/hooks.nsh` unpacks the archive during setup.
   Keep `7z.exe` and `7z.dll` out of the archive: the hook needs them.
-- The app never downloads anything at run time. An engine that is absent is either bundled or
-  installed by the user through the Engines panel's `install_engine` command.
+- Nothing is downloaded on startup. A missing engine is fetched only when the user asks for it
+  in the Engines panel (`install_engine`), and a file dragged from a browser is fetched only
+  after it is dropped. There is no automatic update check.
+- PDF → XLSX is not offered: LibreOffice registers no `calc_pdf_import` filter, so the planner
+  refuses it instead of producing a mislabeled file. `.livp` is refused for the same reason
+  (unsupported input, not a conversion failure). PDF → DOCX/PPTX and every office route need the
+  matching LibreOffice component (Writer/Impress/Calc); without it the job fails with the
+  `office_component_missing` diagnosis rather than a generic error.
+
+## UI design system
+
+- `BRAND.md` is the brand brief (character, references, rejected alternatives);
+  `DESIGN.md` is the input for `copy-any-ui`, not a hand-written stylesheet. Change the design
+  there and run `npx copy-any-ui apply ..\DESIGN.md --cwd app --css src/styles.css` from the
+  repo root. **Never hand-edit inside** `/* copy-any-ui:imports:start */ … /* end */` or
+  `/* copy-any-ui:start */ … /* end */` in `app/src/styles.css`; apply rewrites them and keeps
+  backups in `app/.copy-any-ui/` (gitignored).
+- `copy-any-ui` generates the light/dark semantic tokens in `html:root` (`--background`,
+  `--foreground`, `--card`, `--muted-foreground`, `--primary`, `--primary-foreground`,
+  `--border`, `--destructive`, `--ring`, chart tokens), the type scale, radius, `--cui-*`
+  motion tokens and the Fontsource imports. The app's `:root` only adds derived tokens
+  (`--sheet`, `--seg`, `--seg-line`, `--accent-soft`, `--sub` via `color-mix()`) and app-only
+  colours (`--accent-ink`, `--ok`, `--on-ok`, shadows). Use the semantic tokens in TSX
+  (`bg-background`, `text-muted-foreground`, `border-border`, `text-destructive`, `bg-border`,
+  `var(--primary)`, …), not removed names like `bg-bg`, `text-muted`, `border-line`, `text-bad`.
+- Keep the unlayered `html body` / `html.clear` override rules **after**
+  `/* copy-any-ui:end */` in `styles.css`: they restore the translucent studio sheet and the
+  transparent wheel/orb windows that the generated `html body` background would cover.
+- Fonts are self-hosted through `@fontsource/ibm-plex-sans-arabic` and
+  `@fontsource/ibm-plex-mono` (imports inside the markers); never load fonts from a CDN. The
+  app makes no runtime network requests.
+- Motion uses the generated calm `--cui-*` tokens (durations, `--cui-ease-out`,
+  `--cui-press-scale`); keep the `prefers-reduced-motion` rules working.
+- `copy-any-ui lint` warnings about `shadow`/`borderWidth`/`borderColor` component sub-tokens
+  and unreferenced palette aliases are expected.
 
 ## Conventions
 

@@ -85,9 +85,21 @@ cd app
 npx tsc --noEmit
 npm test
 npm run build
+
+# Android schema/updater tests, lint and debug APK (JDK 17 + Android SDK 35)
+cd android
+./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon
 ```
 
 ## Privacy & Offline Rules
 
 - Never add networking crates (`reqwest`, `ureq`, `hyper`, etc.) to `crates/core`, `crates/cli`, `crates/localdrop`, or `app/src-tauri/Cargo.toml`. `crates/core/tests/offline.rs` enforces this automatically.
 - Never make unprompted network requests on startup or during file conversion. Any optional download (such as the On-Demand Engine Manager) must require explicit user interaction and verify SHA-256 before extraction.
+
+## Update Manifest & Release Integrity Rules
+
+- `packaging/updates/manifest.json` and `android/updates/manifest.json` are one registry and must stay identical. Every digest, size, URL and signing certificate pin must come from the real published artifact — never invent placeholders.
+- The manifest schema is strict v1. Changes to `crates/core/src/update.rs` and Android `UpdateChecker.parseManifest` must keep rejecting unknown fields, legacy object-shaped `packages`, non-HTTPS URLs, invalid digests and partial signature pairs. Add regression tests for every new field or rule.
+- A SHA-256 checksum is not a publisher signature. Desktop `zeidex-convert update --verify` verifies SHA-256 and, when `signing_key_id` + `signature` are present, an Ed25519 signature over `zeidex-update-package-v1` against `RELEASE_SIGNING_KEYS`. Until a real release public key is pinned, entries are reported as `checksum-only (no publisher signature)`. Never add a private key or fake signature to the repository.
+- Android verifies the downloaded APK's signing certificate against both `OFFICIAL_CERT_SHA256` and the installed app's certificate before offering installation. A release APK signed by any other key must be rejected; rotate keys only with an explicit migration plan.
+- Hosting changes are required before the primary `zeidexsoft.com` update URL works; clients fall back to the raw GitHub manifest while the site returns its SPA HTML.
