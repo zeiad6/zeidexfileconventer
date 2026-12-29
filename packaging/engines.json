@@ -150,28 +150,28 @@
           "version": "13.64",
           "url": "https://sourceforge.net/projects/exiftool/files/exiftool-13.64_64.zip/download",
           "sha256": "72C29C44D1E860EEBCAEFA71692D979AF9858FE9A6D7D791A5E7F1DAC77804AF",
-          "size": 10000000,
+          "size": 11217963,
           "kind": "zip"
         },
         "zbar": {
           "version": "0.23.95",
           "url": "https://github.com/mchehab/zbar/releases/download/0.23.95/zbar-win_x86_64-VfW.zip",
           "sha256": "40E01FB14CD8B02C99934A76A801EBD535C0A7F55D644A9D8FEDE0B71253AE09",
-          "size": 2500000,
+          "size": 8121985,
           "kind": "zip"
         },
         "whisper": {
           "version": "b5454",
           "url": "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-x64.zip",
           "sha256": "6BA69E3482D7826214F90A6A9C84CA07782AEC1E1D0C6A7C30C994FD5D816CCB",
-          "size": 6000000,
+          "size": 8928640,
           "kind": "zip"
         },
         "realesrgan": {
           "version": "20220424",
           "url": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip",
           "sha256": "ABC02804E17982A3BE33675E4D471E91EA374E65B70167ABC09E31ACB412802D",
-          "size": 45000000,
+          "size": 45474481,
           "kind": "zip"
         }
       }

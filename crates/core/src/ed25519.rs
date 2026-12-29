@@ -1,9 +1,10 @@
 //! Ed25519 signature verification (RFC 8032), std only.
 //!
-//! Update manifests are signed by the publisher and verified against public keys compiled into
-//! the binary. Keeping verification dependency-free preserves the zero-dependency core while
-//! giving updates real authentication: a SHA-256 digest only proves the bytes match the manifest,
-//! not who wrote it.
+//! This is a standalone verifier tested in isolation; no production update or CLI path calls it
+//! and no release signing keys are compiled into the binary. Keeping verification
+//! dependency-free preserves the zero-dependency core, but a SHA-256 digest in an update
+//! manifest still proves only that the bytes match the manifest, not who wrote it, until a real
+//! publisher key is added and wired into verification.
 
 /// Refuse signatures whose S scalar is not canonical, as RFC 8032 requires.
 const L: [u8; 32] = [

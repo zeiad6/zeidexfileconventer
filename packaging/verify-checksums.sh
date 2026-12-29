@@ -47,6 +47,12 @@ while IFS= read -r line || [ -n "$line" ]; do
     echo "$0: malformed line in $sums: $line" >&2
     exit 1
   fi
+  case "$name" in
+    */* | *\\* | '..' | '.' | '')
+      echo "$0: unsafe filename in $sums: $name" >&2
+      exit 1
+      ;;
+  esac
   file="$dir/$name"
   if [ ! -f "$file" ]; then
     echo "$0: missing file named by $sums: $file" >&2

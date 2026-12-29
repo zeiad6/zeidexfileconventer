@@ -279,7 +279,18 @@ export const COPY = {
   payInstant: ['Instant Stars', 'نجوم فورية'],
   payChain: ['Crypto / Blockchain', 'عملات رقمية / بلوكتشين'],
   tonLabel: ['TON wallet:', 'محفظة TON:'],
+  usdtLabel: ['USDT:', 'عنوان USDT:'],
   langSwitch: ['العربية', 'English'],
+  switchLanguage: ['Switch language', 'تبديل اللغة'],
+  colStatus: ['Status', 'الحالة'],
+  colEngine: ['Engine', 'المحرّك'],
+  colLocation: ['Location', 'الموقع'],
+  colActions: ['Actions', 'إجراءات'],
+  osLabel: ['OS', 'نظام التشغيل'],
+  profileLabel: ['Build profile', 'نمط البناء'],
+  time: ['Time', 'الزمن'],
+  shelfAria: ['Floating drop orb', 'الدائرة العائمة لإفلات الملفات'],
+  wheelAria: ['Conversion wheel', 'عجلة التحويل'],
 } satisfies Record<string, Pair>;
 
 export type CopyKey = keyof typeof COPY;

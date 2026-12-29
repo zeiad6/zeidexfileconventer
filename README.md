@@ -44,7 +44,7 @@
 | 🖼️ | **الصور**: JPEG، PNG، WebP، AVIF، HEIC، TIFF، GIF، BMP، SVG، ICO، PDF، مع قصّ بنِسب جاهزة وإزالة EXIF |
 | 🎬 | **الفيديو**: MP4، MKV، WebM، MOV، AVI، GIF، MP3، M4A، WAV؛ ضغط، قصّ، تسريع، تدوير، دمج |
 | 📄 | **المستندات**: DOCX/ODT → PDF، PDF → DOCX، PDF → صور، دمج وتقسيم وترتيب صفحات PDF، وMarkdown/HTML/EPUB/DOCX عبر Pandoc. مسارات PDF ↔ Office تحتاج LibreOffice مكتملاً (Writer/Impress)؛ و**PDF → XLSX غير مدعوم** لأن LibreOffice لا يملك مرشّح استيراد PDF إلى Calc، فيُرفض الطلب برسالة واضحة بدل إنتاج ملف مضلّل |
-| 🔎 | **التعرّف على النص (OCR)**: صفحة بصفحة من PDF ممسوح أو صورة إلى PDF قابل للبحث أو نص أو Markdown أو JSON، بالعربية والإنجليزية؛ الصفحة التي تحمل طبقة نص تُنسخ كما هي، و`--pages 3-4` يقرأ نطاقاً فقط |
+| 🔎 | **التعرّف على النص (OCR)**: صفحة بصفحة من PDF ممسوح أو صورة إلى PDF قابل للبحث أو نص أو Markdown أو JSON، بالعربية والإنجليزية؛ طبقة النص الموثوقة (اليسرى الاتجاه) تُعاد استخدامها، أما طبقات RTL أو غير الموثوقة فتُعترف بـTesseract بدل نسخها، و`--pages 3-4` يقرأ نطاقاً فقط؛ مخرجات JSON تتضمن المحرك واللغة وأسطراً مع مواضعها وثقتها (راجع [`docs/OCR_ARCHITECTURE.md`](docs/OCR_ARCHITECTURE.md)) |
 | ✍️ | **الترجمة النصية**: SRT ↔ VTT ↔ ASS، تفريغ صوتي محلي عبر whisper.cpp |
 | 🔐 | **الخصوصية**: لا رفع، لا تتبّع، إزالة بيانات GPS والبيانات الوصفية اختيارياً |
 | 🧹 | **الحذف الآمن**: Shredder بمرور واحد أو عدة مرورات للملفات الحساسة |
@@ -170,9 +170,9 @@ packaging/       المحرّكات، حزم لينكس، Flatpak، سجل ال�
 
 - لا يفتح التطبيق أي اتصال شبكي من تلقاء نفسه: لا فحص تحديثات، ولا تحليلات، ولا تتبّع، ولا معرّفات. الشبكة تُستخدم فقط في ثلاثة أفعال يطلبها المستخدم صراحةً: تثبيت محرك من لوحة المحرّكات، وإفلات رابط ملف من المتصفح ليُنزَّل، وLocalDrop على شبكتك المحلية.
 - إزالة EXIF/GPS خيار صريح في كل تحويل صور.
-- لا يوجد تحديث تلقائي في هذا البناء. تحقّق من أي تنزيل يدوي بمقارنته بـ SHA-256 المنشور في `SHA256SUMS-*.txt`. بيان الإصدارات يحمل حقلي `signature` و`signing_key_id`، لكن هذا البناء لا يتحقق من التوقيع — يتعامل معهما كبيانات تعريفية فقط ولا يقدّمهما كضمان أمني.
+- لا يوجد تحديث تلقائي في هذا البناء. تحقّق من أي تنزيل يدوي بمقارنته بـ SHA-256 المنشور في `SHA256SUMS-*.txt`. البيان الحالي لا يحمل حقلي `signature` و`signing_key_id` على أي حزمة، والمحلّل يتعامل معهما (لو وُجدا) كبيانات تعريفية فقط: هذا البناء لا يتحقق من أي توقيع ناشر ولا يقدّمه كضمان أمني.
 
-- تحديثات أندرويد تُقبل فقط إذا طابق الملف SHA-256 **وشهادة توقيع APK** المثبّتة في التطبيق وفي النسخة الحالية. على سطح المكتب يتحقّق `zeidex-convert update --verify` من سلامة SHA-256 للبيان؛ والتحقق الرقمي Ed25519 يكون مفعّلاً بعد تثبيت مفتاح الإصدار العام في `RELEASE_SIGNING_KEYS`، وإلى حينها يُعرض بوضوح أنه **checksum-only** وليس توقيعاً من الناشر. التفاصيل في [`docs/AUDIT.md`](docs/AUDIT.md).
+- تحديثات أندرويد تُقبل فقط إذا طابق الملف SHA-256 **وشهادة توقيع APK** المثبّتة في التطبيق وفي النسخة الحالية. على سطح المكتب لا يوجد تحقق Ed25519 مدمج في التحديثات: يعرض `zeidex-convert update` البيان المضمّن فقط دون تنزيل، ولا يوجد `--verify` ولا `RELEASE_SIGNING_KEYS` ولا حالة **checksum-only**؛ وحدة `ed25519.rs` قائمة كمحقّق مستقل مُختبَر لكن أي مسار إنتاج في التحديث/CLI لا يستدعيها. أي حقل `signature` لو وُجد يُطبع كمعلومة غير مُتحقَّق منها. التفاصيل في [`docs/AUDIT.md`](docs/AUDIT.md).
 
 ## المطوّر
 
@@ -297,25 +297,27 @@ It installs silently, checks the app and the unpacked `engines.7z` are on disk, 
 
 ## Update verification
 
-Updates are described by one strict v1 manifest (`packaging/updates/manifest.json`):
+Updates are described by one schema-v1 manifest (`packaging/updates/manifest.json`, kept byte-identical in `android/updates/manifest.json`):
 
 ```bash
-# List packages, versions, digests and signature status
+# List the bundled manifest: packages, versions, digests and URLs (no download, no --verify)
 cargo run -p zeidex-cli -- update
-
-# Verify a downloaded package against a manifest (match by file name or pass --id <id>)
-cargo run -p zeidex-cli -- update --manifest packaging/updates/manifest.json --verify path/to/zeidex-convert.apk
 ```
 
-The command checks the manifest schema, HTTPS URLs, package id uniqueness and 64-hex digests. A
-SHA-256 digest detects corruption but does not prove who wrote the manifest, so each entry is
-reported as `checksum-only (no publisher signature)` until a real offline Ed25519 release public
-key is pinned in `RELEASE_SIGNING_KEYS` (`crates/core/src/update.rs`); signed entries are verified
-against that pinned key. The Android updater verifies SHA-256 and requires the downloaded APK's
-signing certificate to match both the compiled official certificate pin and the installed app's
-certificate before allowing installation. The primary `zeidexsoft.com` manifest path still needs
-hosting that serves JSON instead of the site's SPA shell; clients detect the non-JSON response and
-fall back to the raw GitHub manifest.
+The desktop parser (`crates/core/src/update.rs`) is a hand-rolled schema-v1 substring parser: it
+requires the v1 array markers and, per package, an `https://` URL without spaces/control
+characters, a 64-hex digest, first-wins duplicate ids and paired signature fields when present;
+unknown keys and invalid entries are ignored. A SHA-256 digest detects corruption but does not
+prove who wrote the manifest, and this build integrates no Ed25519 publisher verification: there
+is no `RELEASE_SIGNING_KEYS`, `verify_signature` or canonical signing payload in `update.rs`, no
+`--verify`/`--manifest` CLI verification and no `checksum-only` status. (`crates/core/src/ed25519.rs`
+is a standalone, tested std-only verifier that no production update/CLI path calls; any `signature`
+field is printed by `update` only as informational, not verified.) The Android updater verifies
+SHA-256 and requires the downloaded APK's signing certificate to match both the compiled official
+certificate pin and the installed app's certificate before allowing installation. The primary
+`zeidexsoft.com` manifest path still needs hosting that serves JSON instead of the site's SPA
+shell; the Android client detects the non-JSON response and falls back to the raw GitHub manifest,
+while the desktop CLI fetches nothing and lists the bundled manifest only.
 
 ## Why it exists
 
@@ -327,7 +329,7 @@ It is a clean-room rebuild of the idea behind Tangerine File Converter — a mac
 - **Images** — JPEG, PNG, WebP, AVIF, HEIC, TIFF, GIF, BMP, SVG, ICO and PDF, with aspect crops, resolution presets and lossless EXIF removal.
 - **Video and audio** — MP4, MKV, WebM, MOV, AVI, GIF, MP3, M4A, WAV; compress, trim, speed, rotate, join.
 - **Documents** — DOCX/ODT → PDF and PDF → DOCX, PDF → images, merge/split/reorder/rotate PDFs, plus Markdown, HTML, EPUB and DOCX through Pandoc. PDF ↔ Office routes need a full LibreOffice with the matching component (Writer/Impress); **PDF → XLSX is not offered** — LibreOffice registers no Calc PDF-import filter, so the request is refused with a clear message instead of writing a mislabeled file.
-- **OCR** — a scanned PDF (or a single image) becomes a searchable PDF, text, Markdown or JSON in Arabic and English, page by page: a page that already carries a text layer is copied instead of recognised again, a page that fails stays blank instead of failing the document, and `--pages 3-4` reads a window.
+- **OCR** — a scanned PDF (or a single image) becomes a searchable PDF, text, Markdown or JSON in Arabic and English, page by page: a trustworthy (left-to-right) text layer is reused, while RTL or otherwise untrusted layers are re-recognised with Tesseract instead of copied, a page that fails stays blank instead of failing the document, and `--pages 3-4` reads a window. JSON output includes the engine, language and line boxes with confidence; the current Tesseract-only scope and planned multi-engine work are documented in [`docs/OCR_ARCHITECTURE.md`](docs/OCR_ARCHITECTURE.md).
 - **Subtitles** — SRT ↔ VTT ↔ ASS, plus local transcription with whisper.cpp.
 - **Privacy** — no uploads, no telemetry, optional GPS and metadata stripping.
 - **Shredder** — single or multi-pass secure delete.

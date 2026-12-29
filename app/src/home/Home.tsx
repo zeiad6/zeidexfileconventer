@@ -122,7 +122,7 @@ export function Home() {
 
   const choose = useCallback((it: Choice) => {
     if (it.editor) {
-      void openEditor(pathsRef.current, it.id);
+      void openEditor(pathsRef.current, it.id).catch((e) => setRunError(String(e)));
       return;
     }
     if (!it.params.length) {
@@ -154,7 +154,13 @@ export function Home() {
     async (next: string[]) => {
       if (!next.length) return;
       setRunError('');
-      const d = await describePaths(next);
+      let d: Desc;
+      try {
+        d = await describePaths(next);
+      } catch (e) {
+        setRunError(String(e));
+        return;
+      }
       setPaths(next);
       setDesc(d);
       const fallback = MODES.find((m) => d[m].length) ?? 'convert';
@@ -209,7 +215,9 @@ export function Home() {
     const offs = [
       safeListen<string>('open-tool', (id) => pickTool(id)),
       safeListen<void>('open-files', () => {
-        void takePending().then(load);
+        void takePending()
+          .then(load)
+          .catch((e) => setRunError(String(e)));
       }),
       safeListen<void>('hook-error', () => setHookKey('hookOff')),
       // Ctrl+Shift+Space is also used by other apps: never pop up, only explain.

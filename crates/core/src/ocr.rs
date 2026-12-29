@@ -103,6 +103,21 @@ pub enum Source {
     Ocr,
 }
 
+/// One recognised or reconstructed line with its source-image bounding box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextLine {
+    /// 1-based reading order across the page.
+    pub order: usize,
+    pub text: String,
+    /// Mean word confidence for the line, 0–100.
+    pub confidence: f32,
+    /// Bounding box in source-image pixels.
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Page {
     pub number: usize,
@@ -112,6 +127,12 @@ pub struct Page {
     /// Mean word confidence, 0–100; 0 for a text-layer page.
     pub confidence: f32,
     pub text: String,
+    /// Recognised lines with coordinates and reading order (empty for text-layer pages).
+    pub lines: Vec<TextLine>,
+    /// OCR engine that produced this page, or `pdf-text-layer` when reused.
+    pub engine: &'static str,
+    /// Requested OCR language string (empty for a text-layer page).
+    pub lang: String,
     /// Page PDF, present when the requested output is searchable PDF.
     pub pdf: Option<PathBuf>,
 }
@@ -237,7 +258,98 @@ pub fn mean_confidence(tsv: &str) -> Option<f32> {
             }
         }
     }
-    (n > 0).then(|| sum / n as f32)
+    if n > 0 {
+        Some(sum / n as f32)
+    } else {
+        None
+    }
+}
+
+/// Parses Tesseract TSV word rows into ordered lines with bounding boxes.
+///
+/// Tesseract emits one row per token. Grouping by `(page, block, paragraph, line)` keeps its
+/// reading order while preserving the per-line box and mean confidence the UI and structured
+/// export need. Rows with no text or non-word levels are ignored; Arabic is not reordered.
+pub fn parse_tsv_lines(tsv: &str) -> Vec<TextLine> {
+    struct Acc {
+        key: (u32, u32, u32, u32),
+        text: String,
+        sum_conf: f32,
+        /// Words with a usable confidence; Tesseract writes `-1` for tokens it did not score.
+        scored_words: u32,
+        left: u32,
+        top: u32,
+        right: u32,
+        bottom: u32,
+    }
+
+    let mut acc: Vec<Acc> = Vec::new();
+    for raw in tsv.lines().skip(1) {
+        let line = raw.trim_end_matches('\r');
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 12 || f[0] != "5" {
+            continue;
+        }
+        let word = f[11..].join("\t");
+        let word = word.trim();
+        if word.is_empty() {
+            continue;
+        }
+        let (Ok(page), Ok(block), Ok(par), Ok(line_no)) =
+            (f[1].parse::<u32>(), f[2].parse::<u32>(), f[3].parse::<u32>(), f[4].parse::<u32>())
+        else {
+            continue;
+        };
+        let (Ok(left), Ok(top), Ok(width), Ok(height)) =
+            (f[6].parse::<u32>(), f[7].parse::<u32>(), f[8].parse::<u32>(), f[9].parse::<u32>())
+        else {
+            continue;
+        };
+        // Match `mean_confidence`: an unscored token still contributes its text and box, but not
+        // a zero to the line's confidence average.
+        let conf = f[10].parse::<f32>().ok().filter(|c| c.is_finite() && *c >= 0.0);
+        let key = (page, block, par, line_no);
+        let right = left.saturating_add(width);
+        let bottom = top.saturating_add(height);
+        if let Some(a) = acc.iter_mut().find(|a| a.key == key) {
+            if !a.text.is_empty() {
+                a.text.push(' ');
+            }
+            a.text.push_str(word);
+            if let Some(c) = conf {
+                a.sum_conf += c;
+                a.scored_words += 1;
+            }
+            a.left = a.left.min(left);
+            a.top = a.top.min(top);
+            a.right = a.right.max(right);
+            a.bottom = a.bottom.max(bottom);
+        } else {
+            acc.push(Acc {
+                key,
+                text: word.to_string(),
+                sum_conf: conf.unwrap_or(0.0),
+                scored_words: u32::from(conf.is_some()),
+                left,
+                top,
+                right,
+                bottom,
+            });
+        }
+    }
+
+    acc.into_iter()
+        .enumerate()
+        .map(|(i, a)| TextLine {
+            order: i + 1,
+            text: a.text,
+            confidence: if a.scored_words == 0 { 0.0 } else { a.sum_conf / a.scored_words as f32 },
+            left: a.left,
+            top: a.top,
+            width: a.right.saturating_sub(a.left),
+            height: a.bottom.saturating_sub(a.top),
+        })
+        .collect()
 }
 
 /// Conservative clean-up: whitespace and control characters only. Letters, harakat, tatweel,
@@ -333,13 +445,32 @@ pub fn assemble_json(pages: &[Page], report: &Report) -> String {
             Source::TextLayer => "text_layer",
             Source::Ocr => "ocr",
         };
+        let mut lines = String::new();
+        for (j, line) in p.lines.iter().enumerate() {
+            if j > 0 {
+                lines.push(',');
+            }
+            lines.push_str(&format!(
+                "{{\"order\": {}, \"text\": \"{}\", \"confidence\": {:.1}, \"bbox\": {{\"x\": {}, \"y\": {}, \"w\": {}, \"h\": {}}}}}",
+                line.order,
+                json_escape(&line.text),
+                line.confidence,
+                line.left,
+                line.top,
+                line.width,
+                line.height
+            ));
+        }
         out.push_str(&format!(
-            "    {{\"page\": {}, \"source\": \"{}\", \"rotation\": {}, \"confidence\": {:.1}, \"text\": \"{}\"}}{}\n",
+            "    {{\"page\": {}, \"source\": \"{}\", \"engine\": \"{}\", \"lang\": \"{}\", \"rotation\": {}, \"confidence\": {:.1}, \"text\": \"{}\", \"lines\": [{}]}}{}\n",
             p.number,
             source,
+            json_escape(p.engine),
+            json_escape(&p.lang),
             p.rotation,
             p.confidence,
             json_escape(&p.text),
+            lines,
             if i + 1 == pages.len() { "" } else { "," }
         ));
     }
@@ -524,8 +655,8 @@ fn rotate_image(img: &Path, degrees: i32, out: &Path) -> Result<()> {
 }
 
 /// One recognition pass. Asking for `txt` and `tsv` together costs one run and yields both the
-/// text Tesseract lays out and the per-word confidence.
-fn recognise(img: &Path, lang: &str, base: &Path, want_pdf: bool) -> Result<(String, f32)> {
+/// text Tesseract lays out and the per-word confidence/boxes.
+fn recognise(img: &Path, lang: &str, base: &Path, want_pdf: bool) -> Result<(String, f32, Vec<TextLine>)> {
     let mut args: Vec<OsString> = vec![
         img.as_os_str().to_owned(),
         base.as_os_str().to_owned(),
@@ -542,7 +673,8 @@ fn recognise(img: &Path, lang: &str, base: &Path, want_pdf: bool) -> Result<(Str
     engine(Tool::Tesseract, &args)?;
     let text = fs::read_to_string(base.with_extension("txt")).unwrap_or_default();
     let tsv = fs::read_to_string(base.with_extension("tsv")).unwrap_or_default();
-    Ok((text, mean_confidence(&tsv).unwrap_or(0.0)))
+    let lines = parse_tsv_lines(&tsv);
+    Ok((text, mean_confidence(&tsv).unwrap_or(0.0), lines))
 }
 
 struct Job<'a> {
@@ -583,7 +715,7 @@ fn recognise_page(job: &Job, page: usize) -> Result<Page> {
     }
 
     let base = job.page_dir.join(format!("page-{page:04}"));
-    let (mut text, mut confidence) = recognise(&upright, job.lang, &base, job.want_pdf)?;
+    let (mut text, mut confidence, mut lines) = recognise(&upright, job.lang, &base, job.want_pdf)?;
 
     // OSD cannot read a sparse page ("Too few characters"), and a page photographed sideways
     // often has little text. When the first pass is unsure, let the four angles vote.
@@ -594,10 +726,11 @@ fn recognise_page(job: &Job, page: usize) -> Result<Page> {
                 continue;
             }
             let trial_base = job.page_dir.join(format!("page-{page:04}-try{degrees}"));
-            if let Ok((trial_text, trial_conf)) = recognise(&candidate, job.lang, &trial_base, false) {
+            if let Ok((trial_text, trial_conf, trial_lines)) = recognise(&candidate, job.lang, &trial_base, false) {
                 if trial_conf > confidence {
                     text = trial_text;
                     confidence = trial_conf;
+                    lines = trial_lines;
                     rotation = degrees;
                     if job.want_pdf {
                         // The chosen angle must be the one written into the page PDF.
@@ -614,6 +747,9 @@ fn recognise_page(job: &Job, page: usize) -> Result<Page> {
         rotation,
         confidence,
         text: normalize(&text),
+        lines,
+        engine: "tesseract",
+        lang: job.lang.to_string(),
         pdf: job.want_pdf.then(|| base.with_extension("pdf")),
     })
 }
@@ -745,6 +881,9 @@ pub fn run_document(
                 rotation: 0,
                 confidence: 0.0,
                 text: normalize(layer),
+                lines: Vec::new(),
+                engine: "pdf-text-layer",
+                lang: String::new(),
                 pdf,
             });
         } else {
@@ -815,6 +954,9 @@ pub fn run_document(
                 rotation: 0,
                 confidence: 0.0,
                 text: String::new(),
+                lines: Vec::new(),
+                engine: "none",
+                lang: String::new(),
                 pdf: None,
             })
         })
@@ -854,7 +996,17 @@ mod tests {
     use super::*;
 
     fn page(n: usize, text: &str) -> Page {
-        Page { number: n, source: Source::Ocr, rotation: 0, confidence: 80.0, text: text.into(), pdf: None }
+        Page {
+            number: n,
+            source: Source::Ocr,
+            rotation: 0,
+            confidence: 80.0,
+            text: text.into(),
+            lines: Vec::new(),
+            engine: "tesseract",
+            lang: "eng".into(),
+            pdf: None,
+        }
     }
 
     #[test]
@@ -905,6 +1057,90 @@ mod tests {
                    5\t1\t1\t1\t1\t3\t0\t0\t10\t10\t-1\t\n";
         assert_eq!(mean_confidence(tsv), Some(80.0));
         assert_eq!(mean_confidence("no rows"), None);
+    }
+
+    #[test]
+    fn tsv_lines_group_words_with_boxes_and_reading_order() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t90\tHello\n\
+                   5\t1\t1\t1\t1\t2\t42\t20\t25\t12\t70\tworld\n\
+                   5\t1\t1\t1\t2\t1\t10\t50\t60\t12\t80\tSecond\tline\n\
+                   4\t1\t1\t1\t1\t0\t10\t20\t57\t12\t80\t\n";
+        let lines = parse_tsv_lines(tsv);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].order, 1);
+        assert_eq!(lines[0].text, "Hello world");
+        assert_eq!(lines[0].confidence, 80.0);
+        assert_eq!((lines[0].left, lines[0].top, lines[0].width, lines[0].height), (10, 20, 57, 12));
+        assert_eq!(lines[1].order, 2);
+        assert_eq!(lines[1].text, "Second\tline");
+        assert_eq!((lines[1].left, lines[1].top), (10, 50));
+    }
+
+    #[test]
+    fn tsv_lines_preserve_arabic_logical_order() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   5\t1\t1\t1\t1\t1\t0\t0\t40\t20\t95\tبسم\n\
+                   5\t1\t1\t1\t1\t2\t45\t0\t40\t20\t90\tالله\n";
+        let lines = parse_tsv_lines(tsv);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "بسم الله");
+        assert!(lines[0].confidence > 92.0);
+    }
+
+    #[test]
+    fn tsv_lines_exclude_unscored_negative_confidence() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t90\tHello\n\
+                   5\t1\t1\t1\t1\t2\t42\t20\t25\t12\t-1\tworld\n";
+        let lines = parse_tsv_lines(tsv);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Hello world");
+        assert_eq!(lines[0].confidence, 90.0);
+        assert_eq!(mean_confidence(tsv), Some(90.0));
+    }
+
+    #[test]
+    fn tsv_lines_keep_text_when_every_word_is_unscored() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   5\t1\t1\t1\t1\t1\t0\t0\t10\t10\t-1\tword\n";
+        let lines = parse_tsv_lines(tsv);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "word");
+        assert_eq!(lines[0].confidence, 0.0);
+        assert_eq!(mean_confidence(tsv), None);
+    }
+
+    #[test]
+    fn tsv_lines_handles_header_only_and_crlf() {
+        let header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n";
+        assert!(parse_tsv_lines(header).is_empty());
+        let crlf = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\r\n5\t1\t1\t1\t1\t1\t1\t2\t3\t4\t80\tab\r\n5\t1\t1\t1\t1\t2\t5\t2\t3\t4\t60\tcd\r\n";
+        let lines = parse_tsv_lines(crlf);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "ab cd");
+        assert_eq!((lines[0].left, lines[0].top, lines[0].width, lines[0].height), (1, 2, 7, 4));
+    }
+
+    #[test]
+    fn json_includes_engine_language_and_structured_lines() {
+        let mut p = page(1, "Hello world");
+        p.lines = vec![TextLine {
+            order: 1,
+            text: "Hello world".into(),
+            confidence: 80.0,
+            left: 10,
+            top: 20,
+            width: 57,
+            height: 12,
+        }];
+        p.lang = "ara+eng".into();
+        let json = assemble_json(&[p], &Report { pages: 1, ..Report::default() });
+        assert!(json.contains("\"engine\": \"tesseract\""));
+        assert!(json.contains("\"lang\": \"ara+eng\""));
+        assert!(json.contains("\"lines\": ["));
+        assert!(json.contains("\"order\": 1"));
+        assert!(json.contains("\"bbox\": {\"x\": 10, \"y\": 20, \"w\": 57, \"h\": 12}"));
     }
 
     #[test]

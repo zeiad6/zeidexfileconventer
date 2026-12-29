@@ -14,7 +14,7 @@ Calibre, Tesseract, whisper.cpp, Real-ESRGAN, ZBar, qrencode, ExifTool, rhwp).
 
 | Path | What lives there |
 |------|------------------|
-| `crates/core` | Format registry, `Op` model, job planning, engine runner, strict update-manifest parser and std-only Ed25519 verifier (`update.rs`, `ed25519.rs`). **Zero dependencies**, builds and tests offline. |
+| `crates/core` | Format registry, `Op` model, job planning, engine runner, schema-v1 update-manifest parser (`update.rs`) and a standalone std-only Ed25519 verifier module not wired into update/CLI (`ed25519.rs`). **Zero dependencies**, builds and tests offline. |
 | `crates/cli` | Package `zeidex-cli`; the binary it builds is **`zeidex-convert`** (`target/debug/zeidex-convert`), with `targets`, `convert`, `recipe`, `watch`, `tool`, `info`, `qr-make`, `tools`, `doctor`, `update`, `shred` and `integrate` subcommands. |
 | `crates/localdrop` | Encrypted local file handoff to a phone. Own workspace (see below). |
 | `app/` | Vite + React + TypeScript UI (`src/wheel`, `src/shelf`, `src/home`, `src/editor`, `src/jobs`), vitest suites under `test/`. `src/styles.css` holds the copy-any-ui-generated tokens plus the app's derived tokens. |
@@ -112,22 +112,31 @@ entry in `packaging/engines.json` with a verified SHA-256 and a block in both fe
 ## Update rules
 
 - `packaging/updates/manifest.json` is the single registry; `android/updates/manifest.json`
-  must stay byte-for-byte identical. Schema is strict v1: only allowlisted keys, HTTPS URLs
-  without userinfo/control characters, unique package ids, 64-hex `sha256`, and either both or
-  neither of `signing_key_id` + 128-hex Ed25519 `signature`. Old object-shaped `packages`
-  layouts and unknown keys are rejected by both `crates/core/src/update.rs` and Android's
-  `UpdateChecker.parseManifest`.
-- A SHA-256 digest is **not** a publisher signature. Desktop authenticity is an Ed25519
-  signature over `zeidex-update-package-v1` canonical JSON checked against
-  `RELEASE_SIGNING_KEYS` in `crates/core/src/update.rs`; that list stays empty until a real
-  offline release key exists, and the CLI honestly reports `checksum-only (no publisher
-  signature)`. Never invent a key, signature, certificate pin or digest.
+  must stay byte-for-byte identical. Schema is v1 (`manifest_version: 1` + a `packages`
+  array). The Rust parser in `crates/core/src/update.rs` is a zero-dependency structural
+  parser scoped to the top-level `"packages"` array: it handles JSON escapes, braces inside
+  strings, and arbitrary whitespace, requires `manifest_version: 1` and a `"packages"` array,
+  then per package a non-empty id/name/platform/version, a positive `version_code`, an
+  `https://` URL with a non-empty host and no userinfo/spaces/control characters, a 64-hex
+  `sha256`, first-wins duplicate ids, and either both or neither of `signing_key_id` +
+  128-hex `signature`. Unknown keys and invalid entries are ignored, not rejected.
+  Android's `UpdateChecker.parseManifest` is stricter for the selected Android entry (exact
+  id/platform, URL host with no userinfo, certificate-pin match) but also ignores unknown
+  keys. Legacy object-shaped `packages` layouts are rejected by both.
+- A SHA-256 digest is **not** a publisher signature, and no Ed25519 verification is
+  integrated into desktop updates: `update.rs` has no `RELEASE_SIGNING_KEYS`,
+  `verify_signature` or `zeidex-update-package-v1` canonical payload, and the CLI implements
+  no `update --verify` and never prints a `checksum-only` status. `ed25519.rs` is a standalone
+  std-only verifier (tested, exposed as `pub mod` only) that no production update/CLI path
+  calls. The CLI `update` lists the bundled manifest only and prints any `signature` field as
+  `informational, not verified here`. Never invent a key, signature, certificate pin or digest.
 - Android additionally pins `OFFICIAL_CERT_SHA256` in `UpdateChecker.kt`. It accepts an APK
   only when the archive signer matches both the pinned official certificate and the installed
   app certificate; missing/different pins fail closed.
 - Releases must actually be published at the manifest URLs. The marketing site currently
-  returns its SPA HTML for `/updates/manifest.json`; clients detect the non-JSON body and fall
-  back to the raw GitHub manifest.
+  returns its SPA HTML for `/updates/manifest.json`; the Android client detects the non-JSON
+  body and falls back to the raw GitHub manifest. The desktop CLI never fetches a manifest —
+  `update` lists the bundled one only.
 
 ## Engine rules
 

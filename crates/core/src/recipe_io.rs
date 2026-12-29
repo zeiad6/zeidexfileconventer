@@ -61,14 +61,17 @@ enum JsonVal {
     Obj(HashMap<String, JsonVal>),
 }
 
+const MAX_JSON_DEPTH: usize = 32;
+
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(input: &'a str) -> Self {
-        Self { bytes: input.as_bytes(), pos: 0 }
+        Self { bytes: input.as_bytes(), pos: 0, depth: 0 }
     }
 
     fn skip_ws(&mut self) {
@@ -195,10 +198,15 @@ impl<'a> Parser<'a> {
     }
 
     fn array(&mut self) -> Result<JsonVal> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(Error::BadOption("recipe JSON is nested too deeply".into()));
+        }
+        self.depth += 1;
         self.next();
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
             self.next();
+            self.depth -= 1;
             return Ok(JsonVal::Arr(items));
         }
         loop {
@@ -209,6 +217,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b']') => {
                     self.next();
+                    self.depth -= 1;
                     return Ok(JsonVal::Arr(items));
                 }
                 _ => return Err(Error::BadOption("expected ',' or ']' in array".into())),
@@ -217,10 +226,15 @@ impl<'a> Parser<'a> {
     }
 
     fn object(&mut self) -> Result<JsonVal> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(Error::BadOption("recipe JSON is nested too deeply".into()));
+        }
+        self.depth += 1;
         self.next();
         let mut map = HashMap::new();
         if self.peek() == Some(b'}') {
             self.next();
+            self.depth -= 1;
             return Ok(JsonVal::Obj(map));
         }
         loop {
@@ -238,6 +252,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b'}') => {
                     self.next();
+                    self.depth -= 1;
                     return Ok(JsonVal::Obj(map));
                 }
                 _ => return Err(Error::BadOption("expected ',' or '}' in object".into())),
@@ -361,5 +376,13 @@ mod tests {
         assert!(parse_and_validate_recipe_json(r#"{"version": 1, "name": "Single", "steps": "strip"}"#).is_err());
         assert!(parse_and_validate_recipe_json(r#"{"version": 1, "name": "One", "steps": "resize max=1000 | strip"}"#)
             .is_ok());
+    }
+
+    #[test]
+    fn recipe_json_rejects_deeply_nested_payloads() {
+        let nested = format!("{}{}", "[".repeat(64), "]".repeat(64));
+        assert!(parse_and_validate_recipe_json(&nested).is_err());
+        let nested_obj = format!("{}{}", r#"{"a":"#.repeat(64), "1".to_string() + &"}".repeat(64));
+        assert!(parse_and_validate_recipe_json(&nested_obj).is_err());
     }
 }

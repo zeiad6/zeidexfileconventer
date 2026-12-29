@@ -42,6 +42,7 @@ struct ModelEntry {
     name: String,
     url: String,
     sha256: String,
+    size: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -130,16 +131,17 @@ fn fetch_and_verify(
 ) -> Result<(), String> {
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     let mut cmd = Command::new(curl);
-    cmd.args(["-fsSL", "--retry", "2", "--connect-timeout", "20", url, "-o"])
-        .arg(dest)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args(["-fsSL", "--retry", "2", "--connect-timeout", "20", "--max-time", "3600"]).args([
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+    ]);
+    if expected_size > 0 {
+        cmd.arg("--max-filesize").arg(expected_size.to_string());
     }
+    cmd.arg(url).arg("-o").arg(dest).stdin(Stdio::null()).stdout(Stdio::null());
+    hide_window(&mut cmd);
 
     let stop = Arc::new(AtomicBool::new(false));
     let monitor_stop = Arc::clone(&stop);
@@ -180,9 +182,160 @@ fn fetch_and_verify(
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if stderr.is_empty() { format!("download failed ({})", out.status) } else { stderr });
     }
+    if expected_size > 0 {
+        let actual = fs::metadata(dest).map_err(|e| format!("downloaded file missing: {e}"))?.len();
+        if actual != expected_size {
+            let _ = fs::remove_file(dest);
+            return Err(format!("download size mismatch: expected {expected_size} bytes, got {actual}"));
+        }
+    }
     verify_sha256(dest, expected_sha256).inspect_err(|_| {
         let _ = fs::remove_file(dest);
     })
+}
+
+fn hide_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// An archive member must stay under the extraction root on every platform.
+fn is_safe_member_path(name: &str) -> bool {
+    if name.is_empty() || name.contains('\0') || name.starts_with('/') || name.starts_with('\\') {
+        return false;
+    }
+    // Reject `C:...` drive-relative names as well as ordinary parent traversal.
+    if name.as_bytes().get(1) == Some(&b':') {
+        return false;
+    }
+    !name.split(['/', '\\']).any(|part| part == "..")
+}
+
+const MAX_ARCHIVE_ENTRIES: usize = 200_000;
+const MAX_EXTRACTED_FILES: usize = 200_000;
+const MAX_EXTRACTED_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
+fn validate_member_paths(listing: &str, context: &str) -> Result<(), String> {
+    let mut count = 0usize;
+    for raw in listing.lines() {
+        let name = raw.trim_end_matches('\r');
+        if name.is_empty() {
+            continue;
+        }
+        if !is_safe_member_path(name) {
+            return Err(format!("{context} archive contains an unsafe path: {name}"));
+        }
+        count += 1;
+        if count > MAX_ARCHIVE_ENTRIES {
+            return Err(format!("{context} archive has more than {MAX_ARCHIVE_ENTRIES} entries"));
+        }
+    }
+    if count == 0 {
+        return Err(format!("{context} archive is empty"));
+    }
+    Ok(())
+}
+
+fn run_listing(cmd: &mut Command, label: &str) -> Result<String, String> {
+    hide_window(cmd);
+    let out = cmd.stdin(Stdio::null()).output().map_err(|e| format!("{label} listing failed: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("{label} listing failed: {stderr}"));
+    }
+    String::from_utf8(out.stdout).map_err(|_| format!("{label} archive listing is not valid UTF-8"))
+}
+
+fn validate_verbose_listing(listing: &str, context: &str) -> Result<(), String> {
+    for line in listing.lines() {
+        if let Some(first) = line.chars().next() {
+            if matches!(first, 'l' | 'h' | 'c' | 'b' | 'p') {
+                return Err(format!("{context} archive contains symbolic links or special files"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_archive_members(archive: &Path, kind: &str) -> Result<(), String> {
+    match kind {
+        "tar.gz" | "tar.xz" => {
+            let mut names = Command::new("tar");
+            names.arg("-tf").arg(archive);
+            let listing = run_listing(&mut names, "tar")?;
+            validate_member_paths(&listing, "tar")?;
+            let mut verbose = Command::new("tar");
+            verbose.arg("-tvf").arg(archive);
+            let listing = run_listing(&mut verbose, "tar")?;
+            validate_verbose_listing(&listing, "tar")
+        }
+        "zip" => {
+            #[cfg(windows)]
+            {
+                let mut names = Command::new("tar");
+                names.arg("-tf").arg(archive);
+                let listing = run_listing(&mut names, "zip")?;
+                validate_member_paths(&listing, "zip")?;
+                let mut verbose = Command::new("tar");
+                verbose.arg("-tvf").arg(archive);
+                let listing = run_listing(&mut verbose, "zip")?;
+                validate_verbose_listing(&listing, "zip")
+            }
+            #[cfg(not(windows))]
+            {
+                let mut names = Command::new("unzip");
+                names.arg("-Z1").arg(archive);
+                let listing = run_listing(&mut names, "zip")?;
+                validate_member_paths(&listing, "zip")?;
+                let mut verbose = Command::new("unzip");
+                verbose.arg("-Z").arg(archive);
+                let listing = run_listing(&mut verbose, "zip")?;
+                validate_verbose_listing(&listing, "zip")
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Rejects links/special files and caps the unpacked tree so a corrupted or malicious archive
+/// cannot activate links or exhaust the disk before the engine is swapped into place.
+fn validate_extracted_tree(root: &Path) -> Result<(), String> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                return Err(format!("archive contains a symbolic link: {}", path.display()));
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                files += 1;
+                bytes = bytes.saturating_add(meta.len());
+                if files > MAX_EXTRACTED_FILES || bytes > MAX_EXTRACTED_BYTES {
+                    return Err("archive expands beyond the allowed file count or size".into());
+                }
+            } else {
+                return Err(format!("archive contains an unsupported file type: {}", path.display()));
+            }
+        }
+    }
+    if files == 0 {
+        return Err("archive contains no files".into());
+    }
+    Ok(())
 }
 
 /// Hashes `path` and compares it with the pinned digest. Called twice per install: once after
@@ -198,6 +351,7 @@ fn verify_sha256(path: &Path, expected: &str) -> Result<(), String> {
 }
 
 fn extract_archive(archive: &Path, kind: &str, target: &Path, comp_name: &str) -> Result<(), String> {
+    validate_archive_members(archive, kind)?;
     fs::create_dir_all(target).map_err(|e| e.to_string())?;
     match kind {
         "raw" => {
@@ -208,26 +362,27 @@ fn extract_archive(archive: &Path, kind: &str, target: &Path, comp_name: &str) -
         }
         "raw.gz" => {
             let dst = target.join(comp_name);
-            let out = Command::new("gzip")
-                .args(["-dc"])
-                .arg(archive)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("gzip failed: {e}"))?;
+            let file = fs::File::create(&dst).map_err(|e| e.to_string())?;
+            let mut cmd = Command::new("gzip");
+            cmd.args(["-dc"]).arg(archive).stdin(Stdio::null()).stdout(Stdio::from(file)).stderr(Stdio::piped());
+            hide_window(&mut cmd);
+            let out = cmd.output().map_err(|e| format!("gzip failed: {e}"))?;
             if !out.status.success() {
+                let _ = fs::remove_file(&dst);
                 return Err(format!("gzip extraction failed: {}", String::from_utf8_lossy(&out.stderr)));
             }
-            fs::write(&dst, out.stdout).map_err(|e| e.to_string())?;
             make_executable(&dst);
             Ok(())
         }
         "tar.gz" | "tar.xz" => {
             let mut cmd = Command::new("tar");
             cmd.arg("-xf").arg(archive).arg("-C").arg(target).stdin(Stdio::null());
+            hide_window(&mut cmd);
             let out = cmd.output().map_err(|e| format!("tar failed: {e}"))?;
             if !out.status.success() {
                 return Err(format!("tar extraction failed: {}", String::from_utf8_lossy(&out.stderr)));
             }
+            validate_extracted_tree(target)?;
             flatten_single_subdir(target)?;
             mark_tree_executables(target);
             Ok(())
@@ -236,41 +391,29 @@ fn extract_archive(archive: &Path, kind: &str, target: &Path, comp_name: &str) -
             if let Some(seven) = tools::locate(Tool::SevenZip) {
                 let mut cmd = Command::new(seven);
                 cmd.args(["x", "-y"]).arg(format!("-o{}", target.display())).arg(archive).stdin(Stdio::null());
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                    cmd.creation_flags(CREATE_NO_WINDOW);
-                }
+                hide_window(&mut cmd);
                 let out = cmd.output().map_err(|e| format!("7z failed: {e}"))?;
                 if !out.status.success() {
                     return Err(format!("7z extraction failed: {}", String::from_utf8_lossy(&out.stderr)));
                 }
             } else if cfg!(windows) {
-                let out = Command::new("tar")
-                    .args(["-xf"])
-                    .arg(archive)
-                    .arg("-C")
-                    .arg(target)
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|e| format!("tar failed: {e}"))?;
+                let mut cmd = Command::new("tar");
+                cmd.args(["-xf"]).arg(archive).arg("-C").arg(target).stdin(Stdio::null());
+                hide_window(&mut cmd);
+                let out = cmd.output().map_err(|e| format!("tar failed: {e}"))?;
                 if !out.status.success() {
                     return Err(format!("zip extraction failed: {}", String::from_utf8_lossy(&out.stderr)));
                 }
             } else {
-                let out = Command::new("unzip")
-                    .args(["-q", "-o"])
-                    .arg(archive)
-                    .arg("-d")
-                    .arg(target)
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|e| format!("unzip failed: {e}"))?;
+                let mut cmd = Command::new("unzip");
+                cmd.args(["-q", "-o"]).arg(archive).arg("-d").arg(target).stdin(Stdio::null());
+                hide_window(&mut cmd);
+                let out = cmd.output().map_err(|e| format!("unzip failed: {e}"))?;
                 if !out.status.success() {
                     return Err(format!("unzip failed: {}", String::from_utf8_lossy(&out.stderr)));
                 }
             }
+            validate_extracted_tree(target)?;
             flatten_single_subdir(target)?;
             mark_tree_executables(target);
             Ok(())
@@ -337,6 +480,29 @@ fn mark_tree_executables(root: &Path) {
     }
 }
 
+/// Moves the current engine aside and activates the freshly extracted tree. If activation fails
+/// the old engine is put back so a failed update never destroys a working install.
+fn swap_extracted(extracted: &Path, target: &Path, backup: &Path) -> Result<(), String> {
+    let had_target = target.exists();
+    if had_target {
+        fs::rename(target, backup).map_err(|e| format!("could not move existing engine aside: {e}"))?;
+    }
+    if let Err(e) = fs::rename(extracted, target) {
+        if had_target {
+            let _ = fs::rename(backup, target);
+        }
+        return Err(format!("could not activate extracted engine: {e}"));
+    }
+    Ok(())
+}
+
+fn restore_backup(target: &Path, backup: &Path) {
+    let _ = fs::remove_dir_all(target);
+    if backup.exists() {
+        let _ = fs::rename(backup, target);
+    }
+}
+
 /// One install at a time: two clicks (or a background batch plus a click) must not share a
 /// staging folder, where one could delete the archive the other is about to extract.
 static INSTALLING: Mutex<()> = Mutex::new(());
@@ -362,23 +528,49 @@ pub fn download_and_install(app: &AppHandle, id: &str) -> Result<PathBuf, String
         // what the downloader wrote, not what is on disk at extraction time.
         verify_sha256(&archive, &spec.sha256)?;
 
-        let target = root.join(component_key(id));
-        let _ = fs::remove_dir_all(&target);
-        extract_archive(&archive, &spec.kind, &target, component_key(id))?;
+        // Extract into staging and swap only after the whole archive passed validation. The live
+        // engine folder is never deleted before the replacement is ready.
+        let extracted = staging.join("extracted");
+        extract_archive(&archive, &spec.kind, &extracted, component_key(id))?;
 
-        // Whisper also requires the tiny GGML model file in `engines/models/`.
-        if tool == Tool::Whisper && tools::whisper_model().is_none() {
+        // Whisper also requires the tiny GGML model file in `engines/models/`. Download it into
+        // staging before touching the live engine folder so a failed model download rolls back.
+        let pending_model = if tool == Tool::Whisper && tools::whisper_model().is_none() {
             if let Some(model) = manifest().and_then(|m| m.models.get("whisper-tiny").cloned()) {
                 let model_dir = root.join("models");
-                fs::create_dir_all(&model_dir).map_err(|e| e.to_string())?;
                 let model_dst = model_dir.join(&model.name);
                 let tmp_model = staging.join(&model.name);
                 emit_stage(app, id, "downloading", Some(model.name.clone()));
-                fetch_and_verify(app, id, &model.url, &model.sha256, 0, &tmp_model)?;
+                fetch_and_verify(app, id, &model.url, &model.sha256, model.size, &tmp_model)?;
                 verify_sha256(&tmp_model, &model.sha256)?;
-                fs::rename(&tmp_model, &model_dst).map_err(|e| e.to_string())?;
+                Some((tmp_model, model_dir, model_dst))
+            } else {
+                None
             }
+        } else {
+            None
+        };
+
+        let target = root.join(component_key(id));
+        let backup = root.join(format!(".backup-{}-{}-{stamp}", component_key(id), std::process::id()));
+        let _ = fs::remove_dir_all(&backup);
+        swap_extracted(&extracted, &target, &backup)?;
+
+        let model_result = (|| -> Result<(), String> {
+            if let Some((tmp_model, model_dir, model_dst)) = &pending_model {
+                fs::create_dir_all(model_dir).map_err(|e| e.to_string())?;
+                if model_dst.exists() {
+                    return Err(format!("model destination already exists: {}", model_dst.display()));
+                }
+                fs::rename(tmp_model, model_dst).map_err(|e| format!("could not install model: {e}"))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = model_result {
+            restore_backup(&target, &backup);
+            return Err(e);
         }
+        let _ = fs::remove_dir_all(&backup);
 
         tools::register_bundle_dir(root.clone());
         tools::clear_probe_cache();
@@ -429,7 +621,71 @@ mod tests {
             for (name, comp) in &entry.components {
                 assert_eq!(comp.sha256.len(), 64, "{plat}/{name} has invalid sha256");
                 assert!(comp.url.starts_with("https://"), "{plat}/{name} must use https");
+                assert!(comp.size > 0, "{plat}/{name} has no expected size");
             }
         }
+        for (name, model) in &doc.models {
+            assert_eq!(model.sha256.len(), 64, "model {name} has invalid sha256");
+            assert!(model.url.starts_with("https://"), "model {name} must use https");
+            assert!(model.size > 0, "model {name} has no expected size");
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_archive_member_paths() {
+        for bad in ["", "../evil", "dir/../../evil", "/etc/passwd", "\\evil", "C:\\evil", "C:evil", "a\0b"] {
+            assert!(!is_safe_member_path(bad), "{bad:?} must be rejected");
+        }
+        for good in ["ffmpeg", "bin/tool.exe", "./bin/lib.so", "dir\\file.dll"] {
+            assert!(is_safe_member_path(good), "{good:?} must be accepted");
+        }
+        assert!(validate_member_paths("../evil\nbin/tool\n", "test").is_err());
+        assert!(validate_member_paths("", "test").is_err());
+        assert!(validate_member_paths("bin/tool\nlib/libx.so\n", "test").is_ok());
+        assert!(validate_verbose_listing("lrwxrwxrwx 0 0 0 Jan 1 00:00 link -> /etc/passwd\n", "zip").is_err());
+        assert!(validate_verbose_listing("-rwxr-xr-x 0 0 123 Jan 1 00:00 bin/tool\n", "zip").is_ok());
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        std::env::temp_dir().join(format!("zeidex-engine-manager-{}-{name}-{stamp}", std::process::id()))
+    }
+
+    #[test]
+    fn validates_extracted_tree_and_swap_keeps_backup() {
+        let root = scratch("tree");
+        let extracted = root.join("extracted");
+        fs::create_dir_all(extracted.join("bin")).unwrap();
+        fs::write(extracted.join("bin").join("tool.exe"), b"new").unwrap();
+        validate_extracted_tree(&extracted).expect("regular files are accepted");
+
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(validate_extracted_tree(&empty).is_err());
+
+        let target = root.join("tool");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("old.txt"), b"old").unwrap();
+        let backup = root.join("backup");
+        swap_extracted(&extracted, &target, &backup).unwrap();
+        assert!(target.join("bin").join("tool.exe").exists());
+        assert!(!target.join("old.txt").exists());
+        assert!(backup.join("old.txt").exists());
+        restore_backup(&target, &backup);
+        assert!(target.join("old.txt").exists());
+        assert!(!target.join("bin").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extracted_tree_rejects_symlinks() {
+        let root = scratch("symlink");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        std::os::unix::fs::symlink("file", root.join("link")).unwrap();
+        assert!(validate_extracted_tree(&root).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

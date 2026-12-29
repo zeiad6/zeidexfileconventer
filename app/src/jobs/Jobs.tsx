@@ -148,6 +148,7 @@ export function Jobs() {
   const [report, setReport] = useState<DiagnosticsReport | null>(null);
   /** A command that failed on its own (retry refused), kept apart from job rows. */
   const [actionError, setActionError] = useState<string | null>(null);
+  const failAction = (e: unknown) => setActionError(e instanceof Error ? e.message : String(e));
 
   useEffect(() => safeListen<JobEvent>('job', (event) => dispatch({ type: 'event', event })), []);
 
@@ -163,7 +164,7 @@ export function Jobs() {
           <button
             type="button"
             onClick={() => {
-              void cancelAllJobs();
+              void cancelAllJobs().catch(failAction);
               dispatch({ type: 'clear' });
             }}
           >
@@ -231,22 +232,22 @@ export function Jobs() {
                 style={{
                   width: `${Math.round(row.fraction * 100)}%`,
                   background:
-                    row.state === 'failed' ? 'var(--bad)' : row.state === 'done' ? 'var(--ok)' : 'var(--accent)',
+                    row.state === 'failed' ? 'var(--destructive)' : row.state === 'done' ? 'var(--ok)' : 'var(--primary)',
                 }}
               />
             </div>
             {!row.pair && (row.state === 'run' || row.state === 'paused') && (
               <div className="mt-1 flex flex-wrap gap-1.5">
                 {row.state === 'run' ? (
-                  <button type="button" onClick={() => void pauseJob(row.job)}>
+                  <button type="button" onClick={() => void pauseJob(row.job).catch(failAction)}>
                     {t('pause')}
                   </button>
                 ) : (
-                  <button type="button" onClick={() => void resumeJob(row.job)}>
+                  <button type="button" onClick={() => void resumeJob(row.job).catch(failAction)}>
                     {t('resume')}
                   </button>
                 )}
-                <button type="button" onClick={() => void cancelJob(row.job)}>
+                <button type="button" onClick={() => void cancelJob(row.job).catch(failAction)}>
                   {t('cancel')}
                 </button>
                 {row.state === 'paused' && <span className="self-center text-xs text-muted-foreground">{t('paused')}</span>}
@@ -254,10 +255,10 @@ export function Jobs() {
             )}
             {row.state === 'done' && row.output && (
               <div className="mt-1 flex flex-wrap gap-1.5">
-                <button type="button" onClick={() => void reveal(row.output!)}>
+                <button type="button" onClick={() => void reveal(row.output!).catch(failAction)}>
                   {t('show')}
                 </button>
-                <button type="button" onClick={() => void openOutputFolder(row.output!)}>
+                <button type="button" onClick={() => void openOutputFolder(row.output!).catch(failAction)}>
                   {t('openOutputFolder')}
                 </button>
                 <button type="button" onClick={() => dispatch({ type: 'dismiss', key: row.key })}>
@@ -273,7 +274,7 @@ export function Jobs() {
                     // The retry is a new job with new events; drop the failed row once it starts.
                     void retryJob(row.job)
                       .then(() => dispatch({ type: 'dismiss', key: row.key }))
-                      .catch((err: unknown) => setActionError(err instanceof Error ? err.message : String(err)));
+                      .catch(failAction);
                   }}
                 >
                   {t('retryJob')}
@@ -299,7 +300,7 @@ export function Jobs() {
               </figure>
             )}
             {row.pair && row.state === 'run' && (
-              <button type="button" onClick={() => void localdropCancel()}>
+              <button type="button" onClick={() => void localdropCancel().catch(failAction)}>
                 {t('cancel')}
               </button>
             )}

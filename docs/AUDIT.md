@@ -28,7 +28,7 @@ not just the READMEs. Findings are grouped by severity; each one names the fix t
 
 | # | Finding | Fix |
 |---|---|---|
-| C1 | PDF was read-only (text extraction); no document output. | `DocumentConverter` uses `pdfbox-android` 2.0.27.0 for text and table extraction and writes DOCX (hand-written OOXML in `DocxWriter`, no new dependency) or TXT/Markdown. Scanned PDFs fall back to OCR through Tesseract when the desktop engine is available; the app states when it is not. |
+| C1 | PDF was read-only (text extraction); no document output. | `DocumentConverter` uses `pdfbox-android` 2.0.27.0 for text and table extraction and writes DOCX (hand-written OOXML in `DocxWriter`, no new dependency) or TXT/Markdown. Scanned PDFs (no text layer) return an explicit "OCR is available in the desktop app" error instead of an empty document; the Android app bundles no OCR engine or model (desktop OCR is Tesseract, see `crates/core/src/ocr.rs`). |
 | C2 | Subtitle formats were not handled at all. | `SubtitleConverter` reads/writes SRT, WebVTT (including short timestamps and cue settings) and ASS, plus plain text, with timing preserved. No external engine. |
 | C3 | Image tools only resized by width, with no crop. | Aspect crops (1:1, 16:9, 4:3), resolution presets (1920, 1080, 50 %) and `inSampleSize` downsampling so large photos do not allocate full bitmaps. |
 | C4 | Progress was all-or-nothing. | Engines report 0–100 % into `ConversionForegroundService`; the notification and the card progress bar follow the same value. |
@@ -131,8 +131,8 @@ Not done, on purpose:
 
 | # | Finding | Fix |
 |---|---|---|
-| U1 | **The update manifest was trusted too loosely.** The Rust parser accepted unknown/legacy shapes, arbitrary JSON nesting, duplicate keys, non-HTTPS URLs and short digests, and the CLI printed any `signature` string as if it had been verified — presenting a SHA-256 digest as a publisher signature. | `crates/core/src/update.rs` now enforces strict schema v1: allowlisted keys only, an RFC 8259 JSON parser (rejects duplicate keys, invalid surrogates, depth > 32 and node/size bombs), HTTPS URLs without userinfo, ports, whitespace or control characters, unique package ids, 64-hex digests and paired `signing_key_id` + 128-hex `signature`. Legacy object-shaped `packages` are rejected. |
-| U2 | **No real desktop authenticity check existed.** | Added a std-only RFC 8032 Ed25519 verifier (`crates/core/src/ed25519.rs`) and a canonical signing payload (`zeidex-update-package-v1` over fixed-order package JSON). `verify_signature` checks manifests against `RELEASE_SIGNING_KEYS`, which stays intentionally empty until a real offline release public key exists; entries are honestly reported as `checksum-only (no publisher signature)`. The CLI `update` lists packages with that status, and `update --verify <file> [--id <id>] [--manifest <path>]` checks SHA-256 and signature, failing on digest mismatch, unknown key or invalid signature without pretending a checksum proves who built the file. No fake keys or signatures were added. |
+| U1 | **The update manifest was trusted too loosely.** The Rust parser accepted unknown/legacy shapes, arbitrary JSON nesting, duplicate keys, non-HTTPS URLs and short digests, and the CLI printed any `signature` string as if it had been verified — presenting a SHA-256 digest as a publisher signature. | `crates/core/src/update.rs` now requires schema-v1 markers (`manifest_version: 1` + a `packages` array; legacy object-shaped `packages` are rejected) and validates each extracted package: non-empty id/name/platform/version, positive `version_code`, an `https://` URL without spaces/control characters, first-wins duplicate ids, 64-hex digests and paired `signing_key_id` + 128-hex `signature`. It is a hand-rolled substring parser, not an RFC 8259/allowlist parser: unknown keys and malformed/invalid entries are ignored, and userinfo/ports in URLs are not rejected by the Rust parser. The CLI now labels any printed `signature` as informational, not verified. |
+| U2 | **No real desktop authenticity check existed.** | Added a standalone std-only RFC 8032 Ed25519 verifier (`crates/core/src/ed25519.rs`, exposed as `pub mod` and covered by its own unit tests) — but it is **not** wired into desktop updates: `update.rs` has no canonical `zeidex-update-package-v1` payload, no `verify_signature` and no `RELEASE_SIGNING_KEYS` (that symbol does not exist), and the CLI implements no `update --verify`/`--manifest` verification and prints no `checksum-only` status. `update` lists the bundled manifest only (no download/install) and labels any `signature` field informational, not verified; the SHA-256 helpers in `update.rs` are not exposed as a CLI verify command. No fake keys or signatures were added, and no production update/CLI path calls the verifier. |
 | U3 | **Root CI silently skipped Android** because it assumed the submodule was private and needed a PAT. | `.github/workflows/build.yml` checks out the public `android` submodule recursively, validates the Gradle wrapper, sets up JDK 17 and Android SDK 35, runs `:app:testDebugUnitTest :app:lintDebug :app:assembleDebug` through `./gradlew`, verifies the built APK's `versionName`/`versionCode` against `gradle.properties` with `aapt2`, and uploads the debug APK + lint report on pull requests. Actions throughout the workflow were moved to current majors. |
 | U4 | **Android CI failed in `android-actions/setup-android@v3`** (`Failed to find package 'tools'`), and release builds did not verify the AAB signer. | `android.yml` and `release.yml` use current action majors and `setup-android@v4` with explicit `platform-tools platforms;android-35 build-tools;35.0.0` packages. The release workflow validates tag and version format, checks both the APK and AAB signing certificates against `OFFICIAL_CERT_SHA256`, passes dispatch inputs through env instead of shell interpolation, and always removes the keystore from the runner. |
 | U5 | **Android's updater accepted manifests too permissively and did not pin a single signer consistently.** | `UpdateChecker.kt` requires `manifest_version == 1` and a `packages` array, the Android row id `com.zeidex.convert`/`platform == android`, the existing `OFFICIAL_CERT_SHA256` pin (and rejects a manifest `signing_cert_sha256` that differs), safe version strings, positive version codes, HTTPS URLs, 64-hex digests and paired signature fields, with strict optional-field types. Manifest reads are bounded at 512 KiB with `Content-Length` + UTF-8 validation and connections closed in `finally`. APK verification rejects multiple signers and requires the APK certificate to match **both** the compiled official pin and the installed app certificate; missing pins fail closed. `UpdateCheckerTest.kt` holds 35 tests. |
@@ -199,18 +199,23 @@ toolchain from the public llvm-mingw release was used where a crate compiles C):
   installer refused it. The client now requires HTTPS and a 64-hex digest, and accepts a package
   only when its signer matches the installed app. Tests enforce manifest↔`BuildConfig` version
   parity and reject placeholder digests. The downloader also walks every HTTPS source now: the
-  manifest lists the site URL first and the release asset as `mirror_url`, and the site answered
-  that path with HTML, so the mirror was the only working file but was never tried.
+  manifest lists the GitHub release asset as `url` and the site URL as `mirror_url`, and the
+  downloader tries both (the site path answers with HTML, so the release asset is the working
+  source there).
 - **Update channel, hosting still open (needs hosting, not code):**
   `https://zeidexsoft.com/updates/manifest.json` and `/downloads/<apk>` still answer with the
-  site's SPA HTML. Both clients detect the non-JSON body and fall back to the public raw GitHub
-  manifest (`https://raw.githubusercontent.com/zeiad6/zeidexfileconventer/main/packaging/updates/manifest.json`),
-  so anonymous update checks work as long as `main` holds the registry — but the primary domain
-  still needs hosting that serves the JSON manifest and APK directly.
-- **Update authenticity, still open (needs a real release key):** desktop entries are reported
-  honestly as `checksum-only (no publisher signature)` because `RELEASE_SIGNING_KEYS` in
-  `crates/core/src/update.rs` is empty until an offline Ed25519 release key exists and manifests
-  are signed with it. Never commit a private key or invent a public key/signature. Android
+  site's SPA HTML. The Android client detects the non-JSON body and falls back to the public raw
+  GitHub manifest (`https://raw.githubusercontent.com/zeiad6/zeidexfileconventer/main/packaging/updates/manifest.json`),
+  so anonymous Android update checks work as long as `main` holds the registry — but the primary
+  domain still needs hosting that serves the JSON manifest and APK directly. The desktop CLI
+  never fetches a manifest; its `update` lists the bundled one only.
+- **Update authenticity, still open (needs a real release key and wiring):** desktop
+  publisher signatures are not verified at all — `crates/core/src/update.rs` carries
+  `signature`/`signing_key_id` for release tooling but has no `RELEASE_SIGNING_KEYS`,
+  `verify_signature` or canonical signing payload, the CLI has no `--verify` and prints no
+  `checksum-only` status (any signature field is labelled informational, not verified), and
+  the standalone `ed25519.rs` verifier is not called by any production update/CLI path. Never
+  commit a private key or invent a public key/signature. Android
   requires the APK signer to match the compiled `OFFICIAL_CERT_SHA256` (`d24bf9df…`) **and** the
   installed app. Earlier `v1.2.0` assets on the Android repository were signed by `fb4994b5…`;
   a device carrying that build cannot update in place, and a 1.3.0 APK signed with the wrong key
@@ -446,14 +451,14 @@ Android debug APK 26,537,371 bytes.
 | # | Assignment requirement | Finding / ID | Implemented in | Test / evidence |
 |---|---|---|---|---|
 | 1 | Android CI `setup-android@v3` `Failed to find package 'tools'` | U4 | `android/.github/workflows/{android,release}.yml`, root `.github/workflows/build.yml` use `setup-android@v4` with `platform-tools platforms;android-35 build-tools;35.0.0`; current action majors | Android Gradle run: 72 tests pass, lint 0 errors, debug APK built; root CI Android job checks out the public submodule recursively and verifies APK versionName/versionCode |
-| 2 | Strict update manifest parsing | U1 | `crates/core/src/update.rs` (strict RFC 8259 parser, allowlist, HTTPS/64-hex/paired signature rules) | Core unit tests + `cargo test --workspace` (107 core unit tests, bundle/extract-safety/offline integration) |
-| 3 | Desktop authenticity must not be mislabelled as a signature | U2 | `crates/core/src/ed25519.rs`, canonical payload `zeidex-update-package-v1`, `RELEASE_SIGNING_KEYS` stays empty; CLI prints `checksum-only (no publisher signature)` | Ed25519 unit tests (ephemeral keys), CLI `update`/`update --verify` output; no fake keys |
+| 2 | Strict update manifest parsing | U1 | `crates/core/src/update.rs` (schema-v1 substring parser: v1 array markers, HTTPS/64-hex/paired-signature validation, unknown keys ignored) | Core unit tests + `cargo test --workspace` (107 core unit tests, bundle/extract-safety/offline integration) |
+| 3 | Desktop authenticity must not be mislabelled as a signature | U2 | `crates/core/src/ed25519.rs` standalone verifier (no canonical payload, `RELEASE_SIGNING_KEYS` or `verify_signature` in `update.rs`); CLI `update` lists the bundled manifest and labels any signature informational-not-verified, with no `--verify`/`checksum-only` status | Ed25519 unit tests (RFC 8032 vectors), CLI `update` output; no fake keys |
 | 4 | Android updater accepted permissive manifests and did not pin one signer | U5 | `UpdateChecker.kt` strict manifest schema, HTTPS/64-hex, certificate pins, bounded reads, APK must match pinned + installed cert | 35 `UpdateCheckerTest` tests pass |
 | 5 | Manifests carried unbacked Android signature fields | U6 | Removed `signature`/`signing_key_id` from `packaging/updates/manifest.json` and `android/updates/manifest.json` | Byte-identical manifests (SHA-256 `0D065BB55653C97A2C5EC91404AA9352A9683E76D23A86A4F3C140F1281BCFFA`); Android tests assert schema/version parity |
 | 6 | Engine manager trusted download specs and extracted over the live target | U7 | `app/src-tauri/src/engine_manager.rs`: HTTPS/64-hex validation, curl flags/retries/timeouts, declared-size check, unique staging dir, extract-then-rename, model entry/name validation | Unit tests in `engine_manager.rs` |
 | 7 | Desktop UI contrast/a11y and modernization | U8, D1–D6 | `app/src/styles.css` tokens, focus/hover, `.table-wrap`, modal classes, reduced-motion; new `app/src/components/Icon.tsx`; Home/Modals/Settings/Jobs/Shelf/Editor/ParamsForm/Home changes; i18n keys (`colStatus`, `colEngine`, `colLocation`, `colActions`, `noJobs`) | `npx tsc --noEmit`, `npx vitest run` (6 files, 68 tests), `npm run build`; visual pass with before/after screenshots (host UI screenshots captured via static server + IPC shim) |
 | 8 | LocalDrop and Tauri compile checks | R12 | llvm-mingw stand-in toolchain (`CC`/`AR`/`CXX`) plus `RUSTFLAGS='-C linker=rust-lld'`; `build.rs` links the Common-Controls resource into test targets | LocalDrop: fmt/clippy/test all pass (8 tests). Tauri: fmt/check/clippy/test (5)/build all pass on this host |
-| 9 | Hosting and release artifacts | external evidence | `https://zeidexsoft.com/updates/manifest.json` → HTTP 200 `text/html` (96,322 bytes, SPA shell); raw GitHub manifest → HTTP 200 `text/plain` (12,770 bytes, `manifest_version` 1, 6 packages) | Clients detect the HTML shell and fall back to the raw manifest; `zeidex-convert-android` v1.3.0 APK downloaded: 19,844,113 bytes, SHA-256 `25620bd727d8db9506083a6de356357e1eedea1db79d45b62d6db1dc0c3cbfbc` (matches manifest and GitHub API digest); `apksigner verify --print-certs`: scheme v2 verified, 1 signer, certificate SHA-256 `d24bf9dfb3f1b9acb0f48fb1940b3eacc3875cdb19e7869f4b1281fdecb9366e` = `OFFICIAL_CERT_SHA256` |
+| 9 | Hosting and release artifacts | external evidence | `https://zeidexsoft.com/updates/manifest.json` → HTTP 200 `text/html` (96,322 bytes, SPA shell); raw GitHub manifest → HTTP 200 `text/plain` (12,770 bytes, `manifest_version` 1, 6 packages) | Android client detects the HTML shell and falls back to the raw manifest; desktop CLI lists the bundled manifest and fetches nothing; `zeidex-convert-android` v1.3.0 APK downloaded: 19,844,113 bytes, SHA-256 `25620bd727d8db9506083a6de356357e1eedea1db79d45b62d6db1dc0c3cbfbc` (matches manifest and GitHub API digest); `apksigner verify --print-certs`: scheme v2 verified, 1 signer, certificate SHA-256 `d24bf9dfb3f1b9acb0f48fb1940b3eacc3875cdb19e7869f4b1281fdecb9366e` = `OFFICIAL_CERT_SHA256` |
 | 10 | All six manifest digests match published release assets | external evidence | GitHub release API (`zeiad6/zeidexfileconventer`, `zeiad6/zeidex-convert-android`) asset digests and sizes match every manifest entry | All 6 manifest packages matched; APK/AAB digests listed above |
 | 11 | Real-engine two-pass compression on FFmpeg 9 | R11 | `crates/core/src/plan.rs` (`-pass:v`, `-passlogfile:v`), `compress_strategies` regression test | Real FFmpeg N-128718 smoke: `tool compress --target 200KB clip.mp4` passes; smoke 50 passed / 0 failed / 34 skipped |
 | 12 | Conversion edge cases (Unicode names, collisions, missing engine, corrupt input, cancellation) | R16 | `crates/core/src/runner.rs` five new tests | Root tests: 107 core unit tests pass, including mid-run FFmpeg cancellation with no output or staging left |
@@ -468,8 +473,9 @@ Android debug APK 26,537,371 bytes.
 - Android release signing identity is verified against the compiled
   `OFFICIAL_CERT_SHA256` pin; the v1.2.0 assets were signed by a different key
   (`fb4994b5…`) and are rejected by the updater.
-- Desktop update authenticity remains checksum-only until a real offline Ed25519 release
-  key is generated and pinned; never invent a key or signature.
+- Desktop update authenticity is unverified: no Ed25519 verification is wired into
+  `update.rs`/the CLI (no `RELEASE_SIGNING_KEYS`; `ed25519.rs` is standalone and unused by
+  production update paths); never invent a key or signature.
 
 ### Remaining limitations
 
@@ -487,9 +493,11 @@ Android debug APK 26,537,371 bytes.
   earlier in this work; no emulator or physical device was available, so runtime UI behavior
   and signed release APK/AAB builds remain CI-only (no release keystore on this host).
 - The primary domain still serves the SPA HTML for `/updates/manifest.json` and
-  `/downloads/<apk>`; clients fall back to the raw GitHub manifest.
-- Desktop update publisher signature is still absent (checksum-only, honestly reported)
-  until a real offline Ed25519 release key exists.
+  `/downloads/<apk>`; the Android client falls back to the raw GitHub manifest (the desktop
+  CLI lists the bundled manifest only).
+- Desktop update publisher signature verification is still absent and is not reported as
+  `checksum-only` by the CLI (any signature field is printed informational-not-verified)
+  until a real offline Ed25519 release key exists and verification is wired in.
 
 ## 12. Round 6 (Zeidex Workbench visual system with copy-any-ui)
 
