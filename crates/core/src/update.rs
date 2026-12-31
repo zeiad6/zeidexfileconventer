@@ -288,7 +288,9 @@ fn is_https_url(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("https://") else {
         return false;
     };
-    if rest.is_empty() || s.chars().any(|c| c.is_control() || c == ' ') {
+    // Reject every Unicode whitespace (e.g. U+00A0) as well as control characters: a
+    // non-breaking space inside the authority would otherwise pass the ASCII-only checks.
+    if rest.is_empty() || s.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -513,6 +515,21 @@ mod tests {
             {"id":"e","name":"n","platform":"linux","version":"1","version_code":1,"url":"https:///y","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
         ]}"#;
         assert!(parse_manifest(bad).is_empty());
+    }
+
+    #[test]
+    fn rejects_non_ascii_whitespace_in_urls() {
+        // U+00A0 (non-breaking space) is neither a control char nor ASCII space; it must not
+        // smuggle extra authority/path characters past the URL check.
+        let nbsp = "\u{00a0}";
+        let json = format!(
+            r#"{{"manifest_version":1,"packages":[
+            {{"id":"x","name":"n","platform":"linux","version":"1","version_code":1,
+              "url":"https://example.com/a{nbsp}b","sha256":"{digest}"}}
+        ]}}"#,
+            digest = "a".repeat(64)
+        );
+        assert!(parse_manifest(&json).is_empty(), "U+00A0 in a URL must be rejected");
     }
 
     #[test]

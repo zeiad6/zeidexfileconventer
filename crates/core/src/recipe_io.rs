@@ -62,6 +62,11 @@ enum JsonVal {
 }
 
 const MAX_JSON_DEPTH: usize = 32;
+/// Recipes are kilobyte-sized user text; cap the accepted payload so a huge paste cannot
+/// build a many-times-larger JSON tree in memory.
+const MAX_RECIPE_JSON_BYTES: usize = 4 * 1024 * 1024;
+/// A shareable file carries a handful of recipes; bound array fan-out as well.
+const MAX_RECIPE_ITEMS: usize = 500;
 
 struct Parser<'a> {
     bytes: &'a [u8],
@@ -295,6 +300,12 @@ fn validate_recipe_obj(obj: &HashMap<String, JsonVal>, default_version: u32) -> 
 /// Parses and validates a shareable recipe JSON payload (either `{"version":1,"recipes":[...]}`
 /// or a single recipe object `{"version":1,"name":...,"steps":...}` or an array of recipes).
 pub fn parse_and_validate_recipe_json(json: &str) -> Result<Vec<RecipeSpec>> {
+    if json.len() > MAX_RECIPE_JSON_BYTES {
+        return Err(Error::BadOption(format!(
+            "recipe JSON is too large ({} bytes; limit {MAX_RECIPE_JSON_BYTES} bytes)",
+            json.len()
+        )));
+    }
     let parsed = Parser::new(json).parse()?;
     match parsed {
         JsonVal::Obj(ref map) => {
@@ -315,6 +326,12 @@ pub fn parse_and_validate_recipe_json(json: &str) -> Result<Vec<RecipeSpec>> {
                 if items.is_empty() {
                     return Err(Error::BadOption("`recipes` array is empty".into()));
                 }
+                if items.len() > MAX_RECIPE_ITEMS {
+                    return Err(Error::BadOption(format!(
+                        "too many recipes ({}; limit {MAX_RECIPE_ITEMS})",
+                        items.len()
+                    )));
+                }
                 items
                     .iter()
                     .map(|item| match item {
@@ -329,6 +346,9 @@ pub fn parse_and_validate_recipe_json(json: &str) -> Result<Vec<RecipeSpec>> {
         JsonVal::Arr(items) => {
             if items.is_empty() {
                 return Err(Error::BadOption("recipe list is empty".into()));
+            }
+            if items.len() > MAX_RECIPE_ITEMS {
+                return Err(Error::BadOption(format!("too many recipes ({}; limit {MAX_RECIPE_ITEMS})", items.len())));
             }
             items
                 .iter()
@@ -384,5 +404,27 @@ mod tests {
         assert!(parse_and_validate_recipe_json(&nested).is_err());
         let nested_obj = format!("{}{}", r#"{"a":"#.repeat(64), "1".to_string() + &"}".repeat(64));
         assert!(parse_and_validate_recipe_json(&nested_obj).is_err());
+    }
+
+    #[test]
+    fn recipe_json_rejects_oversized_payload_before_parsing() {
+        // A valid JSON string field padded past the byte budget.
+        let big = format!(r#"{{"version":1,"name":"big","steps":"{}"}}"#, "a".repeat(MAX_RECIPE_JSON_BYTES + 16));
+        assert!(big.len() > MAX_RECIPE_JSON_BYTES);
+        let err = parse_and_validate_recipe_json(&big).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn recipe_json_rejects_too_many_items() {
+        let items: Vec<String> =
+            (0..MAX_RECIPE_ITEMS + 1).map(|i| format!(r#"{{"name":"r{i}","steps":""}}"#)).collect();
+        let json = format!(r#"{{"version":1,"recipes":[{}]}}"#, items.join(","));
+        let err = parse_and_validate_recipe_json(&json).unwrap_err();
+        assert!(err.to_string().contains("too many recipes"), "{err}");
+
+        let top_level = format!("[{}]", items.join(","));
+        let err2 = parse_and_validate_recipe_json(&top_level).unwrap_err();
+        assert!(err2.to_string().contains("too many recipes"), "{err2}");
     }
 }
