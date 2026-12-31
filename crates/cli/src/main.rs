@@ -81,9 +81,18 @@ fn split_args(args: &[std::ffi::OsString]) -> Result<(HashMap<String, String>, V
         match a.to_str() {
             Some("--") => only_files = true,
             Some(flag) if flag.starts_with("--") => {
-                let key = &flag[2..];
-                let val = it.next().ok_or_else(|| Error::BadOption(format!("--{key} needs a value")))?;
-                opts.insert(key.to_string(), text(val)?.to_string());
+                let body = &flag[2..];
+                // Accept both `--key value` and `--key=value`; the inline form must not consume
+                // the next positional argument as its value.
+                if let Some((key, value)) = body.split_once('=') {
+                    if key.is_empty() {
+                        return Err(Error::BadOption("empty option name in --=value".into()));
+                    }
+                    opts.insert(key.to_string(), value.to_string());
+                } else {
+                    let val = it.next().ok_or_else(|| Error::BadOption(format!("--{body} needs a value")))?;
+                    opts.insert(body.to_string(), text(val)?.to_string());
+                }
             }
             _ => files.push(PathBuf::from(a)),
         }
@@ -96,6 +105,12 @@ fn real_main(args: &[std::ffi::OsString]) -> Result<bool, Error> {
         print!("{}", USAGE.trim_start());
         return Ok(true);
     };
+    // `zeidex-convert <command> --help` should print usage instead of treating `--help` as an
+    // option that expects a value.
+    if rest.iter().any(|a| matches!(a.to_str(), Some("-h" | "--help"))) {
+        print!("{}", USAGE.trim_start());
+        return Ok(true);
+    }
     match cmd.to_str().unwrap_or_default() {
         "targets" => {
             let (_, files) = split_args(rest)?;

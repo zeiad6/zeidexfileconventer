@@ -196,6 +196,24 @@ fn output_bytes(output: &Path) -> u64 {
     }
 }
 
+/// Commits a directory produced by a plan step to a unique sibling of `target`. When
+/// `extracted` is set, the staged archive tree is safety-validated FIRST; on failure nothing is
+/// renamed and the caller removes the scratch root. Keeping validate-before-rename in one
+/// function is what the regression tests lock down.
+fn commit_output_dir(output: &Path, target: &Path, extracted: bool) -> Result<PathBuf> {
+    if extracted {
+        crate::archive_guard::validate_extracted_tree(output).map_err(|g| Error::Failed {
+            tool: "archive".into(),
+            detail: format!("extraction blocked by safety check: {g}"),
+        })?;
+    }
+    // commit_new takes PLACE itself; only the folder path needs it here.
+    let _guard = PLACE.lock().unwrap_or_else(|p| p.into_inner());
+    let fin = unique_dir(target);
+    fs::rename(output, &fin)?;
+    Ok(fin)
+}
+
 fn run_unit_controlled(
     op: &Op,
     inputs: &[PathBuf],
@@ -276,19 +294,7 @@ fn run_unit_controlled(
         let plan = last.ok_or_else(|| Error::Unsupported("empty recipe".into()))?;
         let target = dest.join(&plan.name);
         if plan.output.is_dir() {
-            if last_step_extract {
-                // Never commit an extracted tree that carries links/special files or exceeds
-                // the archive budgets: the staging dir is removed with `tmp` when this errors.
-                crate::archive_guard::validate_extracted_tree(&plan.output).map_err(|g| Error::Failed {
-                    tool: "archive".into(),
-                    detail: format!("extraction blocked by safety check: {g}"),
-                })?;
-            }
-            // commit_new takes PLACE itself; only the folder path needs it here.
-            let _guard = PLACE.lock().unwrap_or_else(|p| p.into_inner());
-            let fin = unique_dir(&target);
-            fs::rename(&plan.output, &fin)?;
-            Ok(fin)
+            commit_output_dir(&plan.output, &target, last_step_extract)
         } else {
             commit_new(&plan.output, &target)
         }
@@ -1460,6 +1466,50 @@ mod tests {
             .collect();
         assert!(left.is_empty(), "no staging file survives: {left:?}");
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn commit_extracted_dir_commits_a_clean_tree() {
+        let d = scratch("commit-extract-ok");
+        let stage = d.join("extracted");
+        fs::create_dir_all(stage.join("sub")).unwrap();
+        fs::write(stage.join("a.txt"), b"a").unwrap();
+        fs::write(stage.join("sub/b.txt"), b"b").unwrap();
+
+        let target = d.join("archive");
+        let fin = commit_output_dir(&stage, &target, true).expect("clean extracted tree commits");
+        assert_eq!(fin, d.join("archive"));
+        assert!(fin.join("a.txt").is_file());
+        assert!(fin.join("sub/b.txt").is_file());
+        assert!(!stage.exists(), "the staged dir is renamed into place");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commit_extracted_dir_rejects_escape_before_any_rename() {
+        use std::os::unix::fs::symlink;
+        let d = scratch("commit-extract-bad");
+        let stage = d.join("extracted");
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(stage.join("ok.txt"), b"ok").unwrap();
+        // Resolves to a sibling of the extraction root, i.e. outside it.
+        symlink("../zeidex-commit-escape-target", stage.join("evil")).unwrap();
+
+        let target = d.join("archive");
+        let err = commit_output_dir(&stage, &target, true).unwrap_err();
+        assert!(matches!(err, Error::Failed { .. }), "{err:?}");
+        assert!(stage.exists(), "an unsafe tree is left in staging for the caller to remove");
+        assert!(stage.join("ok.txt").is_file(), "regular entries are untouched");
+        assert!(!d.join("archive").exists(), "nothing is committed under the destination name");
+        let committed: Vec<_> = fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("archive"))
+            .collect();
+        assert!(committed.is_empty(), "no archive* destination may appear: {committed:?}");
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

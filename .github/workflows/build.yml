@@ -50,7 +50,7 @@ jobs:
       - run: cargo fmt --all --check
       - name: rustfmt (app crate, not in the workspace)
         if: runner.os == 'Linux'
-        run: rustfmt --check --edition 2021 --config-path rustfmt.toml app/src-tauri/src/*.rs app/src-tauri/build.rs
+        run: rustfmt --check --edition 2021 --config-path rustfmt.toml app/src-tauri/src/*.rs app/src-tauri/tests/*.rs app/src-tauri/build.rs
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       # LocalDrop is its own workspace (it needs a cipher; core and cli stay dependency-free).

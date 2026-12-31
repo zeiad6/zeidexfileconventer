@@ -1,13 +1,17 @@
 //! Defense-in-depth validation for archive trees produced by external extractors.
 //!
 //! 7-Zip already refuses classic path traversal (`../`, absolute names). This module checks
-//! what an extractor can still preserve or fail to bound: symbolic links, special files
-//! (FIFOs, sockets, devices), entry count and uncompressed size. It walks the staged output
-//! *before* the runner renames it into the user-visible folder, so a hostile archive can never
-//! commit a link that points outside the extraction directory.
+//! what an extractor can still preserve or fail to bound: links that escape the extraction
+//! root, Windows junctions/reparse points, special files (FIFOs, sockets, devices), entry
+//! count and uncompressed size. It walks the staged output *before* the runner renames it
+//! into the user-visible folder.
 //!
-//! The checks are std-only and operate on the extracted tree, which keeps them testable
-//! without the external engine.
+//! Policy: ordinary *relative* symlinks that stay inside the root are normal archive content
+//! (software tarballs are full of them) and are preserved. An absolute link or a relative link
+//! whose lexical target resolves outside the root is an escape attempt and rejects the whole
+//! tree. Every link is checked against its own parent, so a chain that escapes must contain a
+//! link whose own target escapes. The checks are std-only and operate on the extracted tree,
+//! which keeps them testable without the external engine.
 
 use std::fmt;
 use std::fs;
@@ -38,7 +42,11 @@ impl fmt::Display for GuardError {
             GuardError::TooLarge(limit) => {
                 write!(f, "archive expands beyond the {limit} byte safety limit")
             }
-            GuardError::Link(p) => write!(f, "archive contains a symbolic link: {}", p.display()),
+            GuardError::Link(p) => write!(
+                f,
+                "archive contains a link that escapes the extraction folder, an absolute link, or a reparse point: {}",
+                p.display()
+            ),
             GuardError::SpecialFile(p) => {
                 write!(f, "archive contains a non-regular file (device/socket/fifo): {}", p.display())
             }
@@ -64,12 +72,58 @@ pub fn validate_extracted_tree(root: &Path) -> Result<TreeStats, GuardError> {
     validate_limited(root, MAX_ENTRIES, MAX_BYTES)
 }
 
+/// Lexically normalizes `.`/`..` components without touching the filesystem, so a target that
+/// does not exist yet (a dangling link) is still classified correctly.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// True when a symlink's target is relative and resolves (lexically) inside `root`.
+/// Absolute targets are always rejected: a portable archive should use relative links, and an
+/// absolute link cannot be guaranteed to point inside the staging tree on another machine.
+fn link_target_is_contained(root: &Path, link_path: &Path) -> Result<bool, GuardError> {
+    let target = fs::read_link(link_path)?;
+    if target.is_absolute() {
+        return Ok(false);
+    }
+    let parent = link_path.parent().unwrap_or(root);
+    let resolved = normalize_lexical(&parent.join(&target));
+    let root_norm = normalize_lexical(root);
+    Ok(resolved.starts_with(&root_norm))
+}
+
+/// Windows directory junctions and other non-symlink reparse points are reported as ordinary
+/// directories by `file_type()` but are followed by `read_dir`; reject them explicitly so the
+/// walk never leaves the root through a mount point.
+#[cfg(windows)]
+fn is_non_symlink_reparse(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x00400;
+    !meta.file_type().is_symlink() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_non_symlink_reparse(_meta: &fs::Metadata) -> bool {
+    false
+}
+
 /// Same walk with caller-chosen budgets, so tests can exercise the caps without creating
 /// hundreds of thousands of files.
 pub fn validate_limited(root: &Path, max_entries: usize, max_bytes: u64) -> Result<TreeStats, GuardError> {
-    // The root itself must not be a link swapped in before the walk.
+    // The root itself must not be a link or junction swapped in before the walk.
     let root_meta = fs::symlink_metadata(root)?;
-    if root_meta.file_type().is_symlink() {
+    if root_meta.file_type().is_symlink() || is_non_symlink_reparse(&root_meta) {
         return Err(GuardError::Link(root.to_path_buf()));
     }
 
@@ -92,6 +146,15 @@ pub fn validate_limited(root: &Path, max_entries: usize, max_bytes: u64) -> Resu
             }
 
             if file_type.is_symlink() {
+                // Preserve ordinary in-tree relative links; block absolute/escaping ones. The
+                // link itself is never recursed into (its target's real entries are walked via
+                // their own paths when they live inside the root).
+                if !link_target_is_contained(root, &path)? {
+                    return Err(GuardError::Link(path));
+                }
+                continue;
+            }
+            if is_non_symlink_reparse(&meta) {
                 return Err(GuardError::Link(path));
             }
             if file_type.is_dir() {
@@ -159,12 +222,43 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlink_inside_tree_is_rejected_without_following() {
+    fn in_tree_relative_symlinks_are_preserved() {
         use std::os::unix::fs::symlink;
-        let root = scratch("symlink");
+        let root = scratch("symlink-ok");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("lib")).unwrap();
         fs::write(root.join("target.txt"), b"ok").unwrap();
-        // An in-tree relative link is still rejected: links are never committed.
+        fs::write(root.join("lib/cli.js"), b"// js").unwrap();
+        // Same-directory link.
         symlink("target.txt", root.join("link.txt")).unwrap();
+        // Versioned software tarballs link bin/* -> ../lib/*; that must stay allowed.
+        symlink("../lib/cli.js", root.join("bin/cli")).unwrap();
+
+        let stats = validate_extracted_tree(&root).expect("in-tree links are not an escape");
+        // Links are counted as entries but not traversed, so only real files/dirs add bytes.
+        assert!(stats.entries >= 6, "{}", stats.entries);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaping_relative_symlink_is_rejected() {
+        use std::os::unix::fs::symlink;
+        let root = scratch("symlink-escape");
+        fs::write(root.join("target.txt"), b"ok").unwrap();
+        // From the root, `../outside` resolves to a sibling of the extraction root.
+        symlink("../zeidex-guard-outside-target", root.join("evil")).unwrap();
+        let err = validate_extracted_tree(&root).unwrap_err();
+        assert!(matches!(err, GuardError::Link(_)), "{err:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_symlink_is_rejected() {
+        use std::os::unix::fs::symlink;
+        let root = scratch("symlink-absolute");
+        symlink("/etc/passwd", root.join("evil")).unwrap();
         let err = validate_extracted_tree(&root).unwrap_err();
         assert!(matches!(err, GuardError::Link(_)), "{err:?}");
         let _ = fs::remove_dir_all(&root);
@@ -184,7 +278,42 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_symlink_is_rejected_when_privilege_allows_creation() {
+    fn windows_directory_junction_is_rejected() {
+        let outside = scratch("junction-outside");
+        fs::create_dir_all(outside.join("target")).unwrap();
+        fs::write(outside.join("target/secret.txt"), b"outside").unwrap();
+
+        let root = scratch("junction-root");
+        let link = root.join("linked");
+        // Junctions need no elevation, unlike symlinks, so this exercises the
+        // FILE_ATTRIBUTE_REPARSE_POINT path on a normal Windows account.
+        let created = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.join("target"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !created {
+            eprintln!("skipped: cannot create a Windows directory junction in this context");
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&outside);
+            return;
+        }
+
+        let err = validate_extracted_tree(&root).unwrap_err();
+        assert!(matches!(err, GuardError::Link(_)), "{err:?}");
+
+        // Remove the junction itself; never recurse through it into `outside`.
+        let _ = fs::remove_dir(&link);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_in_tree_symlink_is_allowed_when_privilege_allows_creation() {
         use std::os::windows::fs::symlink_file;
         let root = scratch("win-symlink");
         fs::write(root.join("target.txt"), b"ok").unwrap();
@@ -194,8 +323,7 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
             return;
         }
-        let err = validate_extracted_tree(&root).unwrap_err();
-        assert!(matches!(err, GuardError::Link(_)), "{err:?}");
+        validate_extracted_tree(&root).expect("an in-tree Windows link is contained");
         let _ = fs::remove_dir_all(&root);
     }
 }
