@@ -109,6 +109,13 @@ Adding an operation means touching all five: a format or `Op` variant, a `ToolDe
 entry in `packaging/engines.json` with a verified SHA-256 and a block in both fetch scripts, or
 `crates/core/tests/bundle.rs` fails.
 
+Archive extraction has a second safety boundary: after 7z writes the staged `extracted/` tree and
+before the runner renames it to the destination, `archive_guard::validate_extracted_tree` walks it
+with `symlink_metadata` (never following links) and rejects symlinks/special files plus trees over
+its entry/byte budgets. It runs only for the final `Op::Extract` directory output; generated
+directory outputs (frame strips, etc.) are not archive trees. The engine downloader has its own
+parallel validator in `engine_manager.rs`.
+
 ## Update rules
 
 - `packaging/updates/manifest.json` is the single registry; `android/updates/manifest.json`
@@ -117,7 +124,7 @@ entry in `packaging/engines.json` with a verified SHA-256 and a block in both fe
   parser scoped to the top-level `"packages"` array: it handles JSON escapes, braces inside
   strings, and arbitrary whitespace, requires `manifest_version: 1` and a `"packages"` array,
   then per package a non-empty id/name/platform/version, a positive `version_code`, an
-  `https://` URL with a non-empty host and no userinfo/spaces/control characters, a 64-hex
+  `https://` URL with a non-empty host and no userinfo/whitespace/control characters, a 64-hex
   `sha256`, first-wins duplicate ids, and either both or neither of `signing_key_id` +
   128-hex `signature`. Unknown keys and invalid entries are ignored, not rejected.
   Android's `UpdateChecker.parseManifest` is stricter for the selected Android entry (exact
@@ -128,15 +135,19 @@ entry in `packaging/engines.json` with a verified SHA-256 and a block in both fe
   `verify_signature` or `zeidex-update-package-v1` canonical payload, and the CLI implements
   no `update --verify` and never prints a `checksum-only` status. `ed25519.rs` is a standalone
   std-only verifier (tested, exposed as `pub mod` only) that no production update/CLI path
-  calls. The CLI `update` lists the bundled manifest only and prints any `signature` field as
-  `informational, not verified here`. Never invent a key, signature, certificate pin or digest.
+  calls. The CLI `update` lists the compile-time bundled manifest by default and prints any
+  `signature` field as `informational, not verified here`; `update --manifest PATH` lists an
+  explicitly supplied local file labelled external/unverified. It must never read a manifest
+  implicitly from the current working directory (an earlier CWD-relative override let a local
+  `packaging/` tree masquerade as the bundled registry). Never invent a key, signature,
+  certificate pin or digest.
 - Android additionally pins `OFFICIAL_CERT_SHA256` in `UpdateChecker.kt`. It accepts an APK
   only when the archive signer matches both the pinned official certificate and the installed
   app certificate; missing/different pins fail closed.
 - Releases must actually be published at the manifest URLs. The marketing site currently
   returns its SPA HTML for `/updates/manifest.json`; the Android client detects the non-JSON
   body and falls back to the raw GitHub manifest. The desktop CLI never fetches a manifest —
-  `update` lists the bundled one only.
+  `update` lists the bundled one by default (or an explicit `--manifest` file).
 
 ## Engine rules
 
