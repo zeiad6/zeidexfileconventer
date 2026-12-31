@@ -333,6 +333,7 @@ fn extract_json_bool(block: &str, key: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn parses_packages_from_manifest() {
@@ -377,14 +378,103 @@ mod tests {
         }
     }
 
+    /// Reads the canonical desktop manifest and, when the Android submodule is
+    /// checked out, its byte-identical copy from a repository root. A missing
+    /// `android/` tree is reported as `None` instead of failing: core-only clones
+    /// and source archives do not initialize the submodule.
+    fn read_manifest_pair(repo_root: &Path) -> io::Result<(String, Option<String>)> {
+        let desktop = std::fs::read_to_string(repo_root.join("packaging/updates/manifest.json"))?;
+        let android_path = repo_root.join("android/updates/manifest.json");
+        let android = match std::fs::read_to_string(&android_path) {
+            Ok(text) => Some(text),
+            // A non-recursive clone simply has no android/ working tree.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok((desktop, android))
+    }
+
+    /// Returns an actionable error when the two manifest copies have drifted.
+    fn ensure_manifests_identical(desktop: &str, android: &str) -> Result<(), String> {
+        if desktop == android {
+            return Ok(());
+        }
+        let first_diff = desktop.as_bytes().iter().zip(android.as_bytes()).position(|(a, b)| a != b);
+        match first_diff {
+            Some(byte) => Err(format!(
+                "update manifests diverge at byte {byte} (desktop {} bytes, android {} bytes); \
+                 packaging/updates/manifest.json and android/updates/manifest.json must stay byte-for-byte identical",
+                desktop.len(),
+                android.len()
+            )),
+            None => Err(format!(
+                "update manifests diverge in length (desktop {} bytes, android {} bytes) while sharing a prefix; \
+                 the two files must stay byte-for-byte identical",
+                desktop.len(),
+                android.len()
+            )),
+        }
+    }
+
+    fn manifest_scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("zeidex-manifest-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     #[test]
     fn desktop_and_android_manifests_are_byte_identical() {
-        let desktop = include_str!("../../../packaging/updates/manifest.json");
-        let android = include_str!("../../../android/updates/manifest.json");
-        assert_eq!(
-            desktop, android,
-            "packaging/updates/manifest.json and android/updates/manifest.json must stay byte-for-byte identical"
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let (desktop, android) = read_manifest_pair(&repo_root)
+            .expect("the in-repo packaging/updates/manifest.json must always be readable");
+        let Some(android) = android else {
+            // The Android submodule is optional for core-only work. CI checks it
+            // out (so this assertion runs there) and the Android packaging job
+            // also gates with a literal `cmp`; this skip only affects clones
+            // made without `--recurse-submodules`.
+            eprintln!(
+                "skipping byte-identity check: android submodule not initialized \
+                 (expected android/updates/manifest.json); run `git submodule update --init android`"
+            );
+            return;
+        };
+        ensure_manifests_identical(&desktop, &android).expect(
+            "packaging/updates/manifest.json and android/updates/manifest.json must stay byte-for-byte identical",
         );
+    }
+
+    #[test]
+    fn manifest_pair_loader_reports_missing_android_submodule_as_absent() {
+        let root = manifest_scratch("missing-android");
+        std::fs::create_dir_all(root.join("packaging/updates")).unwrap();
+        std::fs::write(root.join("packaging/updates/manifest.json"), "{\"manifest_version\":1}").unwrap();
+        let (desktop, android) = read_manifest_pair(&root).unwrap();
+        assert!(desktop.contains("manifest_version"));
+        assert!(android.is_none(), "an uninitialized android/ submodule must be reported as absent, not as an error");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_pair_loader_reads_both_copies_when_present() {
+        let root = manifest_scratch("both-present");
+        std::fs::create_dir_all(root.join("packaging/updates")).unwrap();
+        std::fs::create_dir_all(root.join("android/updates")).unwrap();
+        let body = "{\"manifest_version\":1,\"packages\":[]}";
+        std::fs::write(root.join("packaging/updates/manifest.json"), body).unwrap();
+        std::fs::write(root.join("android/updates/manifest.json"), body).unwrap();
+        let (desktop, android) = read_manifest_pair(&root).unwrap();
+        assert_eq!(android.as_deref(), Some(desktop.as_str()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn identity_check_detects_divergence_and_reports_position() {
+        ensure_manifests_identical("{}", "{}").unwrap();
+        let changed = ensure_manifests_identical("{\"a\":1}", "{\"a\":2}").unwrap_err();
+        assert!(changed.contains("diverge at byte"), "{changed}");
+        let length_only = ensure_manifests_identical("abc", "abcd").unwrap_err();
+        assert!(length_only.contains("diverge in length"), "{length_only}");
     }
 
     #[test]

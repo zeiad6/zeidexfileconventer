@@ -21,6 +21,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # update.rs's manifest identity test compares against the android
+          # submodule's copy; without it the test target cannot run the check.
+          submodules: recursive
+      # Fail fast on manifest drift before paying for the Rust/UI builds. The
+      # Rust identity test below is the cross-platform gate; this gives a clear
+      # diff on Linux in seconds.
+      - name: Verify update manifests match byte-for-byte
+        if: runner.os == 'Linux'
+        run: |
+          cmp -s packaging/updates/manifest.json android/updates/manifest.json || {
+            echo "::error::packaging/updates/manifest.json and android/updates/manifest.json differ"
+            diff -u packaging/updates/manifest.json android/updates/manifest.json || true
+            exit 1
+          }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
