@@ -31,6 +31,11 @@ fn main() {
 /// resource it has no Common-Controls 6 manifest: Windows resolves `comctl32.dll` v5, and loading
 /// the test binary dies with `STATUS_ENTRYPOINT_NOT_FOUND` on `TaskDialogIndirect` (pulled in by
 /// the dialog plugin) before a single test runs.
+///
+/// The extra link argument MUST be test-scoped (`rustc-link-arg-tests`): a global
+/// `rustc-link-arg` also feeds the normal `zeidex-app` bin, which already links tauri-build's
+/// resource, producing two `VERSION` resources (CVT1100 duplicate resource / LNK1123) in the
+/// release NSIS build.
 fn link_resource_into_tests() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -39,7 +44,7 @@ fn link_resource_into_tests() {
     for name in ["libresource.a", "resource.lib"] {
         let path = std::path::Path::new(&out_dir).join(name);
         if path.is_file() {
-            println!("cargo:rustc-link-arg={}", path.display());
+            println!("cargo:rustc-link-arg-tests={}", path.display());
             return;
         }
     }
