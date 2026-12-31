@@ -413,9 +413,17 @@ jobs:
         shell: bash
         run: |
           cd dist
-          # Actions keeps the build name ("Zeidex Convert_..."); the sums file records the name
-          # GitHub serves ("Zeidex.Convert_..."). Rename the copy, then hash it.
-          for f in *-setup.exe; do mv "$f" "${f// /.}"; done
+          # upload-artifact keeps the path relative to the common parent, so the setup arrives
+          # under nsis/ while the sums file is at the root. Actions keeps the build name
+          # ("Zeidex Convert_..."); the sums file records the name GitHub serves
+          # ("Zeidex.Convert_..."). Move the copy to the root under the served name, then hash.
+          exe="$(find . -type f -name '*-setup.exe' -print -quit)"
+          if [ -z "$exe" ]; then
+            echo "no *-setup.exe found in the downloaded artifact" >&2
+            find . -maxdepth 3 -print >&2
+            exit 1
+          fi
+          mv "$exe" "./$(basename "$exe" | tr ' ' '.')"
           ls -l
           bash ../packaging/verify-checksums.sh SHA256SUMS-windows.txt .
       - name: Install, launch and uninstall
