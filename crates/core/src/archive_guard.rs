@@ -313,17 +313,22 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_in_tree_symlink_is_allowed_when_privilege_allows_creation() {
+    fn windows_relative_symlink_is_allowed_but_absolute_is_rejected() {
         use std::os::windows::fs::symlink_file;
         let root = scratch("win-symlink");
         fs::write(root.join("target.txt"), b"ok").unwrap();
         // Creating symlinks on Windows needs Developer Mode or elevation; skip otherwise.
-        if symlink_file(root.join("target.txt"), root.join("link.txt")).is_err() {
+        // The target must be relative: an absolute link is rejected by design.
+        if symlink_file("target.txt", root.join("link.txt")).is_err() {
             eprintln!("skipped: cannot create Windows symlink in this context");
             let _ = fs::remove_dir_all(&root);
             return;
         }
         validate_extracted_tree(&root).expect("an in-tree Windows link is contained");
+
+        symlink_file(root.join("target.txt"), root.join("absolute-link.txt")).unwrap();
+        let err = validate_extracted_tree(&root).unwrap_err();
+        assert!(matches!(err, GuardError::Link(_)), "{err:?}");
         let _ = fs::remove_dir_all(&root);
     }
 }
