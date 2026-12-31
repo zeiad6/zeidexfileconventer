@@ -147,10 +147,10 @@
           "kind": "zip"
         },
         "exiftool": {
-          "version": "13.64",
-          "url": "https://sourceforge.net/projects/exiftool/files/exiftool-13.64_64.zip/download",
-          "sha256": "72C29C44D1E860EEBCAEFA71692D979AF9858FE9A6D7D791A5E7F1DAC77804AF",
-          "size": 11217963,
+          "version": "13.72",
+          "url": "https://sourceforge.net/projects/exiftool/files/exiftool-13.72_64.zip/download",
+          "sha256": "FDC7DA1F6E26CAC7BFFBC3CAF25DD75EDB6D08C00054EA497036DE585F2A9B77",
+          "size": 11317671,
           "kind": "zip"
         },
         "zbar": {
@@ -221,10 +221,10 @@
           "kind": "zip"
         },
         "exiftool": {
-          "version": "13.64",
-          "url": "https://sourceforge.net/projects/exiftool/files/Image-ExifTool-13.64.tar.gz/download",
-          "sha256": "DCB9F6BE1F6705EE826A92D1522E3FEC1D0B3749CDC061B03C46873D5FE204FC",
-          "size": 7967796,
+          "version": "13.72",
+          "url": "https://sourceforge.net/projects/exiftool/files/Image-ExifTool-13.72.tar.gz/download",
+          "sha256": "E498D841C8C8AB84829C9FC25B8EFB184D8C55380330D400D4F76D5885198A3C",
+          "size": 8099962,
           "kind": "tar.gz",
           "_note": "Official tarball: bin/exiftool plus lib/Image/ExifTool.pm, so the script finds its own library and needs no system ExifTool."
         },
@@ -289,10 +289,10 @@
           "kind": "zip"
         },
         "exiftool": {
-          "version": "13.64",
-          "url": "https://sourceforge.net/projects/exiftool/files/Image-ExifTool-13.64.tar.gz/download",
-          "sha256": "DCB9F6BE1F6705EE826A92D1522E3FEC1D0B3749CDC061B03C46873D5FE204FC",
-          "size": 7967796,
+          "version": "13.72",
+          "url": "https://sourceforge.net/projects/exiftool/files/Image-ExifTool-13.72.tar.gz/download",
+          "sha256": "E498D841C8C8AB84829C9FC25B8EFB184D8C55380330D400D4F76D5885198A3C",
+          "size": 8099962,
           "kind": "tar.gz",
           "_note": "Official tarball: bin/exiftool plus lib/Image/ExifTool.pm, so the script finds its own library and needs no system ExifTool."
         },
@@ -367,10 +367,10 @@
           "minimumMacOS": "11.0"
         },
         "exiftool": {
-          "version": "13.64",
-          "url": "https://sourceforge.net/projects/exiftool/files/Image-ExifTool-13.64.tar.gz/download",
-          "sha256": "DCB9F6BE1F6705EE826A92D1522E3FEC1D0B3749CDC061B03C46873D5FE204FC",
-          "size": 7967796,
+          "version": "13.72",
+          "url": "https://sourceforge.net/projects/exiftool/files/Image-ExifTool-13.72.tar.gz/download",
+          "sha256": "E498D841C8C8AB84829C9FC25B8EFB184D8C55380330D400D4F76D5885198A3C",
+          "size": 8099962,
           "kind": "tar.gz",
           "_note": "Official tarball: bin/exiftool plus lib/Image/ExifTool.pm, so the script finds its own library and needs no system ExifTool."
         },
@@ -452,10 +452,10 @@
           "minimumMacOS": "11.0"
         },
         "exiftool": {
-          "version": "13.64",
-          "url": "https://sourceforge.net/projects/exiftool/files/Image-ExifTool-13.64.tar.gz/download",
-          "sha256": "DCB9F6BE1F6705EE826A92D1522E3FEC1D0B3749CDC061B03C46873D5FE204FC",
-          "size": 7967796,
+          "version": "13.72",
+          "url": "https://sourceforge.net/projects/exiftool/files/Image-ExifTool-13.72.tar.gz/download",
+          "sha256": "E498D841C8C8AB84829C9FC25B8EFB184D8C55380330D400D4F76D5885198A3C",
+          "size": 8099962,
           "kind": "tar.gz",
           "_note": "Official tarball: bin/exiftool plus lib/Image/ExifTool.pm, so the script finds its own library and needs no system ExifTool."
         },
