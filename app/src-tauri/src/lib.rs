@@ -1010,6 +1010,35 @@ async fn detect_faces() -> Result<Vec<Box4>, String> {
     Ok(boxes.into_iter().map(|r| Box4 { x: r.x, y: r.y, w: r.w, h: r.h }).collect())
 }
 
+static NEXT_OVERLAY: AtomicU64 = AtomicU64::new(1);
+
+/// Writes an annotation overlay to a brand-new file in the OS temp directory. `create_new`
+/// (O_CREAT | O_EXCL) refuses to follow a pre-created symlink or overwrite a file; on collision
+/// a fresh name is tried instead.
+fn write_overlay_png_in(dir: &Path, png: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    for _ in 0..32 {
+        let nonce = NEXT_OVERLAY.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("zeidex-overlay-{}-{nonce}.png", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(png) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e.to_string());
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("could not create a temporary overlay file".into())
+}
+
+fn write_overlay_png(png: &[u8]) -> Result<PathBuf, String> {
+    write_overlay_png_in(&std::env::temp_dir(), png)
+}
+
 /// Composites the annotation layer (transparent PNG at preview size) onto the original at
 /// full resolution, as a normal job.
 #[tauri::command]
@@ -1021,12 +1050,7 @@ fn save_annotation(app: AppHandle, src: String, data: String, width: u32, height
     if width == 0 || height == 0 {
         return Err("unknown image size".into());
     }
-    let overlay = std::env::temp_dir().join(format!(
-        "zeidex-overlay-{}-{}.png",
-        std::process::id(),
-        NEXT_JOB.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&overlay, png).map_err(|e| e.to_string())?;
+    let overlay = write_overlay_png(&png)?;
     let op = Op::Overlay { png: overlay.clone(), width, height };
     spawn_job(app, op, vec![PathBuf::from(src)], "annotate".into(), Some(overlay));
     Ok(())
@@ -2137,5 +2161,39 @@ mod capability_tests {
         assert!(open_output_folder("relative/dir".into()).is_err());
         let missing = std::env::temp_dir().join("zeidex-open-folder-does-not-exist");
         assert!(open_output_folder(missing.to_string_lossy().into_owned()).is_err());
+    }
+
+    #[test]
+    fn annotation_overlay_never_overwrites_an_existing_entry() {
+        let dir = std::env::temp_dir().join(format!("zeidex-overlay-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let next = NEXT_OVERLAY.load(Ordering::Relaxed);
+        let occupied = dir.join(format!("zeidex-overlay-{}-{next}.png", std::process::id()));
+        std::fs::write(&occupied, b"stale").unwrap();
+
+        let out = write_overlay_png_in(&dir, b"fresh").expect("collision retries with a new name");
+        assert_ne!(out, occupied);
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"stale");
+        assert_eq!(std::fs::read(&out).unwrap(), b"fresh");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn annotation_overlay_does_not_follow_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("zeidex-overlay-link-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.bin");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let next = NEXT_OVERLAY.load(Ordering::Relaxed);
+        symlink(&victim, dir.join(format!("zeidex-overlay-{}-{next}.png", std::process::id()))).unwrap();
+
+        let out = write_overlay_png_in(&dir, b"fresh").expect("symlink name is skipped");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(std::fs::read(&out).unwrap(), b"fresh");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

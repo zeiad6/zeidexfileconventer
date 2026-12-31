@@ -57,8 +57,9 @@ toolchain: put its `bin` on `PATH`, set `CC=x86_64-w64-mingw32-clang.exe`, `AR=a
 (embed-resource's `compile_for_everything`) already links the icon/version/Common-Controls
 resource into binaries and test harnesses, so `build.rs` deliberately adds no second link
 argument (doing so duplicates VERSION/ICON resources: CVT1100/LNK1123). `cargo test
---manifest-path app/src-tauri/Cargo.toml` runs on Windows (12 tests: 9 unit + 3
-installer-config integration). GUI launch and installers still need Windows CI or real hardware.
+--manifest-path app/src-tauri/Cargo.toml` runs on Windows (13 tests: 10 unit + 3
+installer-config integration; one Unix-only symlink test runs on Linux). GUI launch and
+installers still need Windows CI or real hardware.
 
 ### Building the Windows installer from Linux
 
