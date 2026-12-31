@@ -224,7 +224,8 @@ static REVEAL: AtomicBool = AtomicBool::new(true);
 static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static ACTIVE_JOBS: Mutex<Option<HashMap<u64, Arc<JobControl>>>> = Mutex::new(None);
 /// The request behind each job, so a failed row can be retried without the UI re-sending it.
-static LAST_JOBS: Mutex<Option<HashMap<u64, (Op, Vec<PathBuf>, String)>>> = Mutex::new(None);
+type StoredJob = (Op, Vec<PathBuf>, String);
+static LAST_JOBS: Mutex<Option<HashMap<u64, StoredJob>>> = Mutex::new(None);
 
 fn job_registry() -> &'static Mutex<Option<HashMap<u64, Arc<JobControl>>>> {
     &ACTIVE_JOBS
