@@ -1,9 +1,7 @@
 //! Installer/resource configuration guards for the Tauri shell.
 //!
-//! This integration target also gives the package a real Cargo *test target*: the build script
-//! scopes its Windows Common-Controls resource link to `rustc-link-arg-tests`, which Cargo only
-//! accepts when at least one test target exists. The assertions themselves protect the NSIS
-//! wiring that the release bundle depends on (hooks + icons + bilingual installer).
+//! These assertions protect the NSIS wiring that the release bundle depends on (hooks + icons +
+//! bilingual installer + clean uninstall of the engine tree unpacked after install).
 
 use std::path::PathBuf;
 
@@ -30,6 +28,26 @@ fn installer_is_bilingual_english_and_arabic() {
     let conf = std::fs::read_to_string(root().join("tauri.conf.json")).unwrap();
     assert!(conf.contains("\"English\""), "English installer language required");
     assert!(conf.contains("\"Arabic\""), "Arabic installer language required");
+}
+
+#[test]
+fn uninstall_hook_removes_the_unpacked_engine_tree() {
+    let hooks = std::fs::read_to_string(root().join("windows/hooks.nsh")).expect("windows/hooks.nsh must be readable");
+    let start = hooks
+        .find("!macro NSIS_HOOK_POSTUNINSTALL")
+        .expect("a post-uninstall hook is required to clean up the unpacked engines");
+    let end = hooks[start..].find("!macroend").expect("NSIS_HOOK_POSTUNINSTALL must have a matching !macroend");
+    let body = &hooks[start..start + end];
+    // engines.7z is expanded after installation, so NSIS does not track its files and the
+    // uninstaller must remove the directory recursively itself after the app has stopped.
+    assert!(
+        body.contains("RMDir /r") && body.contains("$INSTDIR\\engines"),
+        "NSIS_HOOK_POSTUNINSTALL must recursively remove $INSTDIR\\engines"
+    );
+    assert!(
+        body.contains("RMDir \"$INSTDIR\"") || body.contains("RMDir /REBOOTOK \"$INSTDIR\""),
+        "the install directory itself must be removed after its engines are gone"
+    );
 }
 
 #[test]

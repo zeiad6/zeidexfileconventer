@@ -14,3 +14,12 @@
   engines_unpacked:
   Delete "$INSTDIR\engines\engines.7z"
 !macroend
+
+; The unpacked tree is created after installation, so NSIS never recorded its files and the
+; generated uninstaller's non-recursive RMDir "$INSTDIR" leaves them behind. Clean it up after
+; the app process has been checked and the installer's own files are gone; /REBOOTOK covers an
+; engine that is still held open.
+!macro NSIS_HOOK_POSTUNINSTALL
+  RMDir /r /REBOOTOK "$INSTDIR\engines"
+  RMDir /REBOOTOK "$INSTDIR"
+!macroend

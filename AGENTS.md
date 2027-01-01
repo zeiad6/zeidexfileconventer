@@ -57,7 +57,7 @@ toolchain: put its `bin` on `PATH`, set `CC=x86_64-w64-mingw32-clang.exe`, `AR=a
 (embed-resource's `compile_for_everything`) already links the icon/version/Common-Controls
 resource into binaries and test harnesses, so `build.rs` deliberately adds no second link
 argument (doing so duplicates VERSION/ICON resources: CVT1100/LNK1123). `cargo test
---manifest-path app/src-tauri/Cargo.toml` runs on Windows (13 tests: 10 unit + 3
+--manifest-path app/src-tauri/Cargo.toml` runs on Windows (14 tests: 10 unit + 4
 installer-config integration; one Unix-only symlink test runs on Linux). GUI launch and
 installers still need Windows CI or real hardware.
 
@@ -169,7 +169,9 @@ never need them).
 - The Windows fetch script packs the staged tree into `engines/engines.7z` when
   `ZEIDEX_PACK_ENGINES=1` (CI sets it; a plain run stays loose for `tauri dev`). NSIS cannot map
   a data block past 2 GB, and `app/src-tauri/windows/hooks.nsh` unpacks the archive during setup.
-  Keep `7z.exe` and `7z.dll` out of the archive: the hook needs them.
+  Keep `7z.exe` and `7z.dll` out of the archive: the hook needs them. Because the unpacked tree
+  is created after installation, `NSIS_HOOK_POSTUNINSTALL` removes `$INSTDIR\engines` recursively
+  (and then `$INSTDIR`) so uninstall does not leave the engine tree behind.
 - Nothing is downloaded on startup. A missing engine is fetched only when the user asks for it
   in the Engines panel (`install_engine`), and a file dragged from a browser is fetched only
   after it is dropped. There is no automatic update check.
