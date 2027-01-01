@@ -22,27 +22,12 @@ fn main() {
         println!("cargo:warning=cross-checking the Windows target: icon and manifest resources skipped");
         return;
     }
+    // `tauri-build` (embed-resource's `compile_for_everything`) already emits a single global
+    // `cargo:rustc-link-arg` for the resource archive, and Cargo applies that to binaries
+    // *and* test harnesses. Adding a second link argument here duplicated the VERSION/ICON
+    // resources in the release bin (CVT1100 / LNK1123) and in test binaries. Leave the
+    // resource linking to `tauri-build`.
     tauri_build::build();
-    link_resource_into_tests();
-}
-
-/// `tauri-build` (through `embed-resource`) attaches the Windows icon/version/manifest resource
-/// only to `bin` targets. The unit-test harness is built from the library target, so without the
-/// resource it has no Common-Controls 6 manifest: Windows resolves `comctl32.dll` v5, and loading
-/// the test binary dies with `STATUS_ENTRYPOINT_NOT_FOUND` on `TaskDialogIndirect` (pulled in by
-/// the dialog plugin) before a single test runs.
-fn link_resource_into_tests() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
-    }
-    let Ok(out_dir) = std::env::var("OUT_DIR") else { return };
-    for name in ["libresource.a", "resource.lib"] {
-        let path = std::path::Path::new(&out_dir).join(name);
-        if path.is_file() {
-            println!("cargo:rustc-link-arg={}", path.display());
-            return;
-        }
-    }
 }
 
 fn cross_checking_windows() -> bool {

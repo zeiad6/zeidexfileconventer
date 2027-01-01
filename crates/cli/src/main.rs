@@ -26,7 +26,8 @@ USAGE:
   zeidex-convert integrate                          add "Open with Zeidex" to the file manager
   zeidex-convert shred --yes <files...>             overwrite 3 times, then delete (cannot be undone;
                                                     SSDs and phones may keep old copies elsewhere)
-  zeidex-convert update                             list the packages in the bundled release manifest (no download)
+  zeidex-convert update [--manifest PATH]           list packages in the bundled manifest, or an explicitly
+                                                    supplied external one (no download/install)
 
 EXAMPLES:
   zeidex-convert convert --to webp *.png --quality 85
@@ -80,9 +81,18 @@ fn split_args(args: &[std::ffi::OsString]) -> Result<(HashMap<String, String>, V
         match a.to_str() {
             Some("--") => only_files = true,
             Some(flag) if flag.starts_with("--") => {
-                let key = &flag[2..];
-                let val = it.next().ok_or_else(|| Error::BadOption(format!("--{key} needs a value")))?;
-                opts.insert(key.to_string(), text(val)?.to_string());
+                let body = &flag[2..];
+                // Accept both `--key value` and `--key=value`; the inline form must not consume
+                // the next positional argument as its value.
+                if let Some((key, value)) = body.split_once('=') {
+                    if key.is_empty() {
+                        return Err(Error::BadOption("empty option name in --=value".into()));
+                    }
+                    opts.insert(key.to_string(), value.to_string());
+                } else {
+                    let val = it.next().ok_or_else(|| Error::BadOption(format!("--{body} needs a value")))?;
+                    opts.insert(body.to_string(), text(val)?.to_string());
+                }
             }
             _ => files.push(PathBuf::from(a)),
         }
@@ -95,6 +105,12 @@ fn real_main(args: &[std::ffi::OsString]) -> Result<bool, Error> {
         print!("{}", USAGE.trim_start());
         return Ok(true);
     };
+    // `zeidex-convert <command> --help` should print usage instead of treating `--help` as an
+    // option that expects a value.
+    if rest.iter().any(|a| matches!(a.to_str(), Some("-h" | "--help"))) {
+        print!("{}", USAGE.trim_start());
+        return Ok(true);
+    }
     match cmd.to_str().unwrap_or_default() {
         "targets" => {
             let (_, files) = split_args(rest)?;
@@ -230,10 +246,25 @@ fn real_main(args: &[std::ffi::OsString]) -> Result<bool, Error> {
             Ok(all)
         }
         "update" => {
-            let manifest_str = std::fs::read_to_string("packaging/updates/manifest.json")
-                .unwrap_or_else(|_| include_str!("../../../packaging/updates/manifest.json").to_string());
+            let (opts, _files) = split_args(rest)?;
+            // The default listing is the compile-time bundled registry. The command used to
+            // silently prefer a CWD-relative packaging/updates/manifest.json while still printing
+            // the "Bundled zeidexsoft.com" heading, so a local tree could masquerade as the
+            // published registry. External manifests now require an explicit --manifest and are
+            // labelled as external/unverified.
+            let (manifest_str, heading) = match opts.get("manifest") {
+                Some(path) => {
+                    let text = std::fs::read_to_string(path)
+                        .map_err(|e| Error::BadOption(format!("cannot read --manifest {path}: {e}")))?;
+                    (text, format!("EXTERNAL manifest from {path} (not the bundled registry; not signature-verified)"))
+                }
+                None => (
+                    include_str!("../../../packaging/updates/manifest.json").to_string(),
+                    "Bundled release manifest (zeidexsoft.com); nothing is downloaded from this command".to_string(),
+                ),
+            };
             let pkgs = zeidex_core::update::parse_manifest(&manifest_str);
-            println!("Bundled release manifest (zeidexsoft.com); nothing is downloaded from this command:");
+            println!("{heading}:");
             println!("{:-<76}", "");
             for p in &pkgs {
                 println!("• Package:   {} [{}]", p.name, p.platform);
@@ -345,4 +376,25 @@ fn run(op: &Op, files: &[PathBuf], opts: &HashMap<String, String>) -> Result<boo
         println!("{}", p.display());
     }
     Ok(results.iter().all(Result::is_ok))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn update_manifest_flag_is_parsed_as_an_option() {
+        let args: Vec<OsString> = vec!["--manifest".into(), "packaging/updates/manifest.json".into()];
+        let (opts, files) = split_args(&args).expect("parse");
+        assert_eq!(opts.get("manifest").map(String::as_str), Some("packaging/updates/manifest.json"));
+        assert!(files.is_empty());
+    }
+
+    #[test]
+    fn update_without_flags_carries_no_manifest_override() {
+        let (opts, files) = split_args(&[]).expect("parse");
+        assert!(!opts.contains_key("manifest"));
+        assert!(files.is_empty());
+    }
 }

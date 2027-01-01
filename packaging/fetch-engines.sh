@@ -217,10 +217,12 @@ get_micromamba() {
   [ -x "$tmp/$mm" ] && return
   # Digests are the ones published next to each micromamba release asset.
   case "$mm" in
-    micromamba-linux-64) sha=701f39c06f8e6a670a0e186c8479b9e5c0502a2f0cda6cef65d83bdd2875e8bd ;;
-    micromamba-linux-aarch64) sha=3bb56786e21b9b24024f599fe9185b4a59dc3f9f59937a42311ee583adbbb23c ;;
-    micromamba-osx-64) sha=8421462a1ef1df9f7acd114f9e2a24c1332ce4f4e29f44465b4acb44e2755172 ;;
-    micromamba-osx-arm64) sha=c547639f5caf742236641c362746abb4a3505774753ecd08fe341643670c4c01 ;;
+    # 2.10.0-0 release assets were re-published upstream on 2026-12-18; these digests match
+    # the release's *.sha256 sidecars and the GitHub asset digests (verified 2026-12-31).
+    micromamba-linux-64) sha=443d1d661dae658b6759b11202ab3f914678e4a0fff571d27c0d574182d1b520 ;;
+    micromamba-linux-aarch64) sha=5a4b89f59e08f077d2110b791b803ee0984478e2768fe3274d9300ee6bff603d ;;
+    micromamba-osx-64) sha=7145a006d7885546b4e3fdfb5115eafa8a8a19b7e11f3d1fdb7ae3ac25bae2dc ;;
+    micromamba-osx-arm64) sha=ac64879196cd2dac613001da3ca6692d50a2ae1610abea22de054de24dae6476 ;;
   esac
   curl -fsSL "https://github.com/mamba-org/micromamba-releases/releases/download/${MM_VERSION}/${mm}" -o "$tmp/$mm"
   verify "$mm" "$tmp/$mm" "$sha"

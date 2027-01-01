@@ -2,6 +2,7 @@
 //! run that engine. std-only so it builds offline; the GUI and the CLI are thin layers on top.
 
 pub mod actions;
+pub mod archive_guard;
 pub mod b64;
 pub mod dehaze;
 pub mod diagnostics;

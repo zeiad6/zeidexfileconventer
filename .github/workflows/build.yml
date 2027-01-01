@@ -21,6 +21,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # update.rs's manifest identity test compares against the android
+          # submodule's copy; without it the test target cannot run the check.
+          submodules: recursive
+      # Fail fast on manifest drift before paying for the Rust/UI builds. The
+      # Rust identity test below is the cross-platform gate; this gives a clear
+      # diff on Linux in seconds.
+      - name: Verify update manifests match byte-for-byte
+        if: runner.os == 'Linux'
+        run: |
+          cmp -s packaging/updates/manifest.json android/updates/manifest.json || {
+            echo "::error::packaging/updates/manifest.json and android/updates/manifest.json differ"
+            diff -u packaging/updates/manifest.json android/updates/manifest.json || true
+            exit 1
+          }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -35,7 +50,7 @@ jobs:
       - run: cargo fmt --all --check
       - name: rustfmt (app crate, not in the workspace)
         if: runner.os == 'Linux'
-        run: rustfmt --check --edition 2021 --config-path rustfmt.toml app/src-tauri/src/*.rs app/src-tauri/build.rs
+        run: rustfmt --check --edition 2021 --config-path rustfmt.toml app/src-tauri/src/*.rs app/src-tauri/tests/*.rs app/src-tauri/build.rs
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       # LocalDrop is its own workspace (it needs a cipher; core and cli stay dependency-free).
@@ -398,9 +413,17 @@ jobs:
         shell: bash
         run: |
           cd dist
-          # Actions keeps the build name ("Zeidex Convert_..."); the sums file records the name
-          # GitHub serves ("Zeidex.Convert_..."). Rename the copy, then hash it.
-          for f in *-setup.exe; do mv "$f" "${f// /.}"; done
+          # upload-artifact keeps the path relative to the common parent, so the setup arrives
+          # under nsis/ while the sums file is at the root. Actions keeps the build name
+          # ("Zeidex Convert_..."); the sums file records the name GitHub serves
+          # ("Zeidex.Convert_..."). Move the copy to the root under the served name, then hash.
+          exe="$(find . -type f -name '*-setup.exe' -print -quit)"
+          if [ -z "$exe" ]; then
+            echo "no *-setup.exe found in the downloaded artifact" >&2
+            find . -maxdepth 3 -print >&2
+            exit 1
+          fi
+          mv "$exe" "./$(basename "$exe" | tr ' ' '.')"
           ls -l
           bash ../packaging/verify-checksums.sh SHA256SUMS-windows.txt .
       - name: Install, launch and uninstall

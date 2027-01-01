@@ -334,9 +334,9 @@ if (Test-Path $seven) {
 # ExifTool: the official Windows build is a packed exe, so no Perl is needed. `-k` pauses at the
 # end of every run, which would hang each job, so the shipped copy is the plain exiftool.exe.
 $exif = Get-Pinned `
-  "https://sourceforge.net/projects/exiftool/files/exiftool-13.64_64.zip/download" `
-  "72C29C44D1E860EEBCAEFA71692D979AF9858FE9A6D7D791A5E7F1DAC77804AF" `
-  "exiftool-13.64_64.zip"
+  "https://sourceforge.net/projects/exiftool/files/exiftool-13.72_64.zip/download" `
+  "FDC7DA1F6E26CAC7BFFBC3CAF25DD75EDB6D08C00054EA497036DE585F2A9B77" `
+  "exiftool-13.72_64.zip"
 Expand-Flat $exif (Join-Path $dst "exiftool")
 Rename-Item (Join-Path $dst "exiftool\exiftool(-k).exe") "exiftool.exe"
 
