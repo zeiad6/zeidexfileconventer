@@ -29,7 +29,7 @@ struct PlatformEntry {
     components: HashMap<String, ComponentEntry>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ComponentEntry {
     pub url: String,
     pub sha256: String,

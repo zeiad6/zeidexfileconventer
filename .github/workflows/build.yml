@@ -94,30 +94,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libxtst-dev libx11-dev
-          # TEMPORARY diagnostic capture (revert once the failure is root-caused):
-          # emit only the first diagnostic block (ANSI-free) as annotations.
-          set +e
-          CARGO_TERM_COLOR=never cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets -- -D warnings > /tmp/tauri-step.log 2>&1
-          rc=$?
-          if [ $rc -ne 0 ]; then
-            echo "clippy failed rc=$rc"
-            grep -E "^(error|warning)" -A 9 /tmp/tauri-step.log | head -10 | sed 's/^/::error::CLIPPY: /'
-            exit $rc
-          fi
-          CARGO_TERM_COLOR=never cargo test --manifest-path app/src-tauri/Cargo.toml > /tmp/tauri-step.log 2>&1
-          rc=$?
-          if [ $rc -ne 0 ]; then
-            echo "cargo test failed rc=$rc"
-            grep -E "panicked at|FAILED" -A 9 /tmp/tauri-step.log | head -10 | sed 's/^/::error::TEST: /'
-            exit $rc
-          fi
-      - name: Upload Tauri backend step log (debug)
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: tauri-step-log
-          path: /tmp/tauri-step.log
-          if-no-files-found: ignore
+          cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path app/src-tauri/Cargo.toml
       - name: engine smoke test (real conversions)
         if: runner.os == 'Linux'
         run: |
