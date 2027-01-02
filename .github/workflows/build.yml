@@ -96,6 +96,7 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev libxtst-dev libx11-dev
           # TEMPORARY diagnostic capture (revert once the failure is root-caused):
           # mirror first diagnostics into annotations so they are readable without log access.
+          echo "::error::TAURI-STEP-CONTROL-MARKER"
           set +e
           cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets -- -D warnings > /tmp/tauri-step.log 2>&1
           rc=$?
@@ -103,6 +104,8 @@ jobs:
             echo "clippy failed rc=$rc"
             grep -E "^(error|warning)(\[|:)" /tmp/tauri-step.log | head -15 | sed 's/^/::error::TAURI-CLIPPY: /'
             grep -E "^[[:space:]]+-->" /tmp/tauri-step.log | head -15 | sed 's/^/::error::TAURI-CLIPPY-LOC: /'
+            head -20 /tmp/tauri-step.log | sed 's/^/::error::TAURI-CLIPPY-HEAD: /'
+            tail -15 /tmp/tauri-step.log | sed 's/^/::error::TAURI-CLIPPY-TAIL: /'
             exit $rc
           fi
           cargo test --manifest-path app/src-tauri/Cargo.toml > /tmp/tauri-step.log 2>&1
@@ -113,6 +116,13 @@ jobs:
             tail -25 /tmp/tauri-step.log | sed 's/^/::error::TAURI-TEST-TAIL: /'
             exit $rc
           fi
+      - name: Upload Tauri backend step log (debug)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tauri-step-log
+          path: /tmp/tauri-step.log
+          if-no-files-found: ignore
       - name: engine smoke test (real conversions)
         if: runner.os == 'Linux'
         run: |

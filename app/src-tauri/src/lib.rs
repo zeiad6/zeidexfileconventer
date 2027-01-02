@@ -1868,7 +1868,7 @@ fn download_dragged_url_blocking(url: String) -> Result<String, String> {
     // `create_new` never follows a file or symlink someone else put at this name.
     let (target, mut file) = loop {
         let stamp =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let candidate = tmp_dir.join(format!("dragged_{stamp}.{ext}"));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
             Ok(f) => break (candidate, f),
@@ -1879,7 +1879,7 @@ fn download_dragged_url_blocking(url: String) -> Result<String, String> {
     // Header capture file for curl -D, likewise exclusively created beside the target.
     let headers_path = loop {
         let stamp =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let candidate = tmp_dir.join(format!(".dragged_{stamp}.headers"));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
             Ok(_) => break candidate,
