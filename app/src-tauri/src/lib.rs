@@ -1734,10 +1734,15 @@ fn fetch_dragged_url(initial: &str, file: &mut std::fs::File, headers_path: &Pat
         ];
         if !parsed.is_ip_literal {
             // Pin the validated addresses: the connection below goes to exactly the
-            // public IPs that were checked, never to a second DNS answer.
-            let addrs = ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>().join(",");
-            args.push("--resolve".into());
-            args.push(format!("{}:{}:{}", parsed.host, parsed.port, addrs));
+            // public IPs that were checked, never to a second DNS answer. One
+            // `--resolve` entry per address (curl also accepts a comma list, but
+            // separate entries keep IPv6 literals unambiguous).
+            let host = &parsed.host;
+            let port = parsed.port;
+            for ip in &ips {
+                args.push("--resolve".into());
+                args.push(format!("{host}:{port}:{ip}"));
+            }
         }
         args.push("--".into());
         args.push(current.clone());
