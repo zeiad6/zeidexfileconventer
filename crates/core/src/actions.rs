@@ -78,18 +78,33 @@ pub fn move_to(paths: &[PathBuf], dir: &Path) -> Result<Vec<PathBuf>> {
             let name = p.file_name().ok_or_else(|| Error::BadOption(format!("{} has no name", p.display())))?;
             let target = dir.join(name);
             if p.is_dir() {
-                let dst = crate::runner::unique_dir(&target);
-                return fs::rename(p, &dst)
-                    .map(|_| dst)
+                // Claim the destination name exclusively (see `commit_dir_no_replace`):
+                // `unique_dir` + rename replaced a rival empty folder created in between.
+                return crate::runner::commit_dir_no_replace(p, &target)
                     .map_err(|_| Error::Unsupported("moving folders across drives".into()));
             }
             if let Ok(dst) = crate::runner::commit_new(p, &target) {
                 return Ok(dst);
             }
             // Another drive: copy to a staging name there, commit it, then drop the original.
-            let staged = crate::runner::staging_path(dir, "part");
-            let copied =
-                fs::copy(p, &staged).map_err(Error::from).and_then(|_| crate::runner::commit_new(&staged, &target));
+            // The staging file is created exclusively — `fs::copy` onto a predictable name
+            // would truncate (or follow) whatever was planted there.
+            let (staged, mut out) = crate::runner::create_staging_file(dir, "part")?;
+            let copied = {
+                use std::io::Write as _;
+                let result = (|out: &mut fs::File| -> std::io::Result<()> {
+                    let mut input = fs::File::open(p)?;
+                    std::io::copy(&mut input, out)?;
+                    out.flush()
+                })(&mut out);
+                drop(out);
+                result.map_err(Error::from).and_then(|()| {
+                    if let Ok(m) = fs::metadata(p) {
+                        let _ = fs::set_permissions(&staged, m.permissions());
+                    }
+                    crate::runner::commit_new(&staged, &target)
+                })
+            };
             match copied {
                 Ok(dst) => {
                     fs::remove_file(p)?;
@@ -150,9 +165,19 @@ fn shred_one(path: &Path) -> Result<()> {
         f.sync_all()?;
     }
     drop(f);
-    // Hide the original name in the directory entry too before the inode goes.
+    // Hide the original name in the directory entry too before the inode goes. The hidden
+    // name must be free first: renaming onto a planted file would destroy it, and onto a
+    // planted symlink would replace the link and then shred a fresh file at that name.
     let dir = path.parent().unwrap_or(Path::new("."));
-    let hidden = crate::runner::staging_path(dir, "shred");
+    let mut hidden = None;
+    for _ in 0..1024 {
+        let cand = crate::runner::staging_path(dir, "shred");
+        if fs::symlink_metadata(&cand).is_err() {
+            hidden = Some(cand);
+            break;
+        }
+    }
+    let hidden = hidden.ok_or_else(|| Error::Unsupported("could not allocate a staging name".into()))?;
     fs::rename(path, &hidden)?;
     let f = fs::OpenOptions::new().write(true).open(&hidden)?;
     f.set_len(0)?;

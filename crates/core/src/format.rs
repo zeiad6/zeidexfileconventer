@@ -201,6 +201,12 @@ pub fn expand_dropped_paths<P: AsRef<Path>>(paths: &[P]) -> Vec<PathBuf> {
         if out.len() >= MAX_FILES {
             break;
         }
+        // Never descend into a symlinked directory met inside a dropped folder: the link can
+        // point outside the selection (or back into it, forming a cycle). A symlink dropped
+        // explicitly at the top level is still expanded, and links to files stay file leaves.
+        if depth > 0 && std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) && p.is_dir() {
+            continue;
+        }
         if p.is_dir() {
             if depth >= MAX_DEPTH {
                 continue;
@@ -355,6 +361,35 @@ mod tests {
         let targets = common_targets(&expanded);
         assert!(targets.contains(&"mp4") && targets.contains(&"mp3") && !targets.contains(&"mkv"));
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expansion_does_not_descend_into_symlinked_folders_inside_a_drop() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("zeidex-expand-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(dir.join("picked")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(dir.join("picked/a.mkv"), b"1").unwrap();
+        std::fs::write(outside.join("secret.mkv"), b"2").unwrap();
+        // A cycle and an escape, both inside the dropped folder.
+        symlink("..", dir.join("picked/uplink")).unwrap();
+        symlink("../outside", dir.join("picked/extlink")).unwrap();
+        // A link to a file stays a plain file leaf, as before.
+        symlink("a.mkv", dir.join("picked/filelink.mkv")).unwrap();
+
+        let expanded = expand_dropped_paths(&[dir.join("picked")]);
+        assert!(expanded.iter().any(|p| p.ends_with("a.mkv")), "{expanded:?}");
+        assert!(expanded.iter().any(|p| p.ends_with("filelink.mkv")), "{expanded:?}");
+        assert!(
+            expanded
+                .iter()
+                .all(|p| !p.to_string_lossy().contains("outside") && !p.to_string_lossy().contains("uplink")),
+            "linked folders inside the drop are never expanded: {expanded:?}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

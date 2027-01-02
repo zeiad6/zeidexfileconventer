@@ -209,9 +209,44 @@ fn commit_output_dir(output: &Path, target: &Path, extracted: bool) -> Result<Pa
     }
     // commit_new takes PLACE itself; only the folder path needs it here.
     let _guard = PLACE.lock().unwrap_or_else(|p| p.into_inner());
-    let fin = unique_dir(target);
-    fs::rename(output, &fin)?;
-    Ok(fin)
+    commit_dir_no_replace(output, target)
+}
+
+/// Moves the finished directory `src` to `target`, or `target 2`... when that name is taken,
+/// and never knowingly replaces an existing file or directory — not even one another program
+/// creates at the same moment.
+///
+/// Each candidate name is first *claimed* with `create_dir`, which fails if anything already
+/// has the name; the empty claim is then exchanged for the staged directory by a rename.
+/// Before this, the name was picked with `unique_dir` and renamed onto blindly, so a rival
+/// empty directory created in between was silently replaced on Unix. std has no
+/// rename-no-replace for directories, so a rival arriving in the brief claim-release/rename
+/// gap can still win the name; the rename then fails (or, for an empty rival directory on
+/// Unix, replaces it) — when it fails because the name is taken the next candidate is tried
+/// instead of failing the job. Files keep the fully atomic hard-link claim in
+/// [`move_no_replace`].
+pub(crate) fn commit_dir_no_replace(src: &Path, target: &Path) -> Result<PathBuf> {
+    let parent = target.parent().unwrap_or(Path::new("."));
+    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut n = 1u64;
+    loop {
+        let cand = if n == 1 { target.to_path_buf() } else { parent.join(format!("{name} {n}")) };
+        n += 1;
+        match fs::create_dir(&cand) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+        // Our own empty claim: exchange it for the staged tree right away.
+        if let Err(e) = fs::remove_dir(&cand) {
+            return Err(e.into());
+        }
+        match fs::rename(src, &cand) {
+            Ok(()) => return Ok(cand),
+            Err(_e) if taken(&cand) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 fn run_unit_controlled(
@@ -232,9 +267,10 @@ fn run_unit_controlled(
         _ => {}
     }
     let dest = src.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-    // Scratch dir beside the output so the final rename never crosses filesystems.
-    let tmp = staging_path(&dest, "");
-    fs::create_dir_all(&tmp)?;
+    // Scratch dir beside the output so the final rename never crosses filesystems. Created
+    // exclusively: a pre-existing file or symlink at the staging name is never followed or
+    // written through (see `create_staging_dir`).
+    let tmp = create_staging_dir(&dest)?;
     let result = (|| {
         let steps: Vec<&Op> = match op {
             Op::Recipe(steps) => steps.iter().collect(),
@@ -363,25 +399,48 @@ pub fn qr_read(src: &Path) -> Result<String> {
 pub fn duplicates(inputs: &[PathBuf], move_dupes: bool) -> Result<String> {
     use std::collections::HashMap;
     let mut files = Vec::new();
-    let mut stack: Vec<PathBuf> = inputs.to_vec();
-    while let Some(p) = stack.pop() {
-        if p.is_dir() {
-            for e in fs::read_dir(&p)?.flatten() {
+    let mut skipped_links = 0usize;
+    // Explicit symlink policy: a walk never descends into a symlinked directory found inside
+    // a walked tree and never hashes or moves through a symlinked file found there. The old
+    // `Path::is_dir()` walk followed links, so a cycle (`dir/loop -> ..`) expanded into
+    // hundreds of phantom paths and a link to a folder outside the selection pulled that
+    // folder's files into the report — with `move_dupes`, files would have been moved out
+    // of a tree the user never chose. Descent is now into real directories only, which
+    // makes cycles impossible. An explicitly selected top-level symlink is the user's own
+    // choice: a link to a folder is walked once (links inside it are still not followed)
+    // and a link to a file is reported but never moved. Unreadable entries are skipped
+    // instead of aborting the whole report.
+    let mut stack: Vec<(PathBuf, bool)> = inputs.iter().map(|p| (p.clone(), true)).collect();
+    while let Some((p, explicit)) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+        let ft = meta.file_type();
+        if ft.is_symlink() && !explicit {
+            skipped_links += 1;
+            continue;
+        }
+        let is_dir = if ft.is_symlink() { p.is_dir() } else { ft.is_dir() };
+        if is_dir {
+            let Ok(rd) = fs::read_dir(&p) else { continue };
+            for e in rd.flatten() {
                 let name = e.file_name();
                 // Skip hidden entries and our own Duplicates folders so reruns are stable.
                 if !name.to_string_lossy().starts_with('.') && name != "Duplicates" {
-                    stack.push(e.path());
+                    stack.push((e.path(), false));
                 }
             }
-        } else if p.is_file() {
+        } else if ft.is_file() || (explicit && ft.is_symlink() && p.is_file()) {
             files.push(p);
+        } else if ft.is_symlink() {
+            skipped_links += 1;
         }
     }
     files.sort();
     files.dedup();
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
     for f in files {
-        by_size.entry(fs::metadata(&f)?.len()).or_default().push(f);
+        if let Ok(m) = fs::metadata(&f) {
+            by_size.entry(m.len()).or_default().push(f);
+        }
     }
     let mut groups: Vec<Vec<PathBuf>> = Vec::new();
     for (size, same) in by_size {
@@ -390,7 +449,11 @@ pub fn duplicates(inputs: &[PathBuf], move_dupes: bool) -> Result<String> {
         }
         let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
         for f in same {
-            by_hash.entry(crate::sha256::of_reader(fs::File::open(&f)?)?).or_default().push(f);
+            if let Ok(file) = fs::File::open(&f) {
+                if let Ok(digest) = crate::sha256::of_reader(file) {
+                    by_hash.entry(digest).or_default().push(f);
+                }
+            }
         }
         groups.extend(by_hash.into_values().filter(|g| g.len() > 1));
     }
@@ -399,7 +462,11 @@ pub fn duplicates(inputs: &[PathBuf], move_dupes: bool) -> Result<String> {
     }
     groups.sort();
     if groups.is_empty() {
-        return Ok("no duplicates found\n".into());
+        let mut report = "no duplicates found\n".to_string();
+        if skipped_links > 0 {
+            report += &format!("{skipped_links} symbolic link(s) inside the selection were not followed\n");
+        }
+        return Ok(report);
     }
     let mut report = String::new();
     let mut wasted = 0u64;
@@ -410,16 +477,27 @@ pub fn duplicates(inputs: &[PathBuf], move_dupes: bool) -> Result<String> {
         for (i, f) in g.iter().enumerate() {
             let mut line = format!("  {}", f.display());
             if move_dupes && i > 0 {
-                let dir = f.parent().unwrap_or(Path::new(".")).join("Duplicates");
-                fs::create_dir_all(&dir)?;
-                let dst = commit_new(f, &dir.join(f.file_name().unwrap_or_default()))?;
-                line += &format!("  -> {}", dst.display());
+                // An explicitly selected link to a file is reported above but never moved:
+                // moving the path with a hard link would act on the target's content while
+                // removing the link, which is not what "move the duplicate" means.
+                let is_link = fs::symlink_metadata(f).is_ok_and(|m| m.file_type().is_symlink());
+                if is_link {
+                    line += "  (symbolic link kept in place)";
+                } else {
+                    let dir = f.parent().unwrap_or(Path::new(".")).join("Duplicates");
+                    fs::create_dir_all(&dir)?;
+                    let dst = commit_new(f, &dir.join(f.file_name().unwrap_or_default()))?;
+                    line += &format!("  -> {}", dst.display());
+                }
             }
             report += &line;
             report.push('\n');
         }
     }
     report += &format!("{} groups, {wasted} bytes in extra copies\n", groups.len());
+    if skipped_links > 0 {
+        report += &format!("{skipped_links} symbolic link(s) inside the selection were not followed\n");
+    }
     Ok(report)
 }
 
@@ -485,6 +563,7 @@ fn exec_controlled(step: &Step, control: Option<&JobControl>, report: &mut dyn F
             Ok(())
         }
         Step::ExtractMotion { src, dst } => crate::motion::extract_motion_video(src, dst),
+        Step::ArchivePreflight { archive, password } => preflight_archive(archive, password.as_deref(), control),
         Step::SmallestUnder { target, candidates, dst } => {
             let mut best: Option<(u64, &PathBuf)> = None;
             let mut last_err = None;
@@ -512,6 +591,112 @@ fn exec_controlled(step: &Step, control: Option<&JobControl>, report: &mut dyn F
             Ok(fs::rename(out, dst)?)
         }
     }
+}
+
+/// Bound on the `7z l -slt` output the preflight will read. The entry cap (200k) already
+/// bounds a well-formed listing; this bound stops a hostile archive from making the
+/// *listing itself* the memory problem.
+const MAX_LISTING_BYTES: usize = 128 * 1024 * 1024;
+
+/// Runs `7z l -slt` on `archive` and refuses to extract when the declared expansion
+/// breaks the archive guard's budgets. Stderr is drained on its own thread (bounded
+/// storage, unbounded draining) so a chatty 7-Zip can never deadlock against a full
+/// pipe while its stdout is being read.
+fn preflight_archive(archive: &Path, password: Option<&str>, control: Option<&JobControl>) -> Result<()> {
+    let seven = tools::require(Tool::SevenZip)?;
+    let pw = format!("-p{}", password.unwrap_or(""));
+    let mut cmd = command(&seven);
+    cmd.args(["l", "-slt", "-y"])
+        .arg(&pw)
+        .arg("--")
+        .arg(archive)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| Error::Failed {
+        tool: "archive".into(),
+        detail: format!("could not list the archive before extraction: {e}"),
+    })?;
+    let mut stderr_pipe = child.stderr.take();
+    let err_thread = thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let mut buf = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if text.len() < 64 * 1024 {
+                            let take = (64 * 1024 - text.len()).min(n);
+                            text.push_str(&String::from_utf8_lossy(&buf[..take]));
+                        }
+                    }
+                }
+            }
+        }
+        text
+    });
+
+    let mut stdout = child.stdout.take().ok_or_else(|| Error::Failed {
+        tool: "archive".into(),
+        detail: "the archive listing stream was unavailable".into(),
+    })?;
+    let mut listing = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let mut failure: Option<String> = None;
+    loop {
+        if control.is_some_and(|c| c.is_cancelled()) {
+            let _ = child.kill();
+            failure = Some("cancelled".into());
+            break;
+        }
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if listing.len() + n > MAX_LISTING_BYTES {
+                    let _ = child.kill();
+                    failure = Some("the archive listing is too large to verify safely".into());
+                    break;
+                }
+                listing.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                failure = Some(format!("could not read the archive listing: {e}"));
+                break;
+            }
+        }
+    }
+    drop(stdout);
+    let status = child.wait();
+    let stderr = err_thread.join().unwrap_or_default();
+    if let Some(f) = failure {
+        return Err(if f == "cancelled" {
+            Error::Unsupported("cancelled".into())
+        } else {
+            Error::Failed { tool: "archive".into(), detail: f }
+        });
+    }
+    let status = status.map_err(|e| Error::Failed {
+        tool: "archive".into(),
+        detail: format!("could not list the archive before extraction: {e}"),
+    })?;
+    if !status.success() {
+        let detail = stderr.trim().to_string();
+        return Err(Error::Failed {
+            tool: "archive".into(),
+            detail: if detail.is_empty() {
+                format!("could not list the archive before extraction ({status})")
+            } else {
+                detail
+            },
+        });
+    }
+    crate::archive_guard::parse_7z_listing(&String::from_utf8_lossy(&listing)).map_err(|g| Error::Failed {
+        tool: "archive".into(),
+        detail: format!("extraction blocked by safety check: {g}"),
+    })?;
+    Ok(())
 }
 
 /// Strips Windows `\\?\` verbatim prefixes from an argument before passing it to an external
@@ -1218,6 +1403,36 @@ pub fn staging_path(dir: &Path, ext: &str) -> PathBuf {
     dir.join(format!("{STAGING_PREFIX}{}-{n}{dot}{ext}", std::process::id()))
 }
 
+/// Creates a staging directory at a fresh [`staging_path`] name with `create_dir`, which
+/// refuses an existing file, directory or symlink instead of following it. The plain
+/// `create_dir_all` used before would happily write a job's scratch tree through a symlink
+/// someone planted at the predictable staging name. Collisions just draw the next name.
+pub fn create_staging_dir(dir: &Path) -> Result<PathBuf> {
+    for _ in 0..1024 {
+        let cand = staging_path(dir, "");
+        match fs::create_dir(&cand) {
+            Ok(()) => return Ok(cand),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::Unsupported("could not allocate a staging folder name".into()))
+}
+
+/// Like [`create_staging_dir`] for a file: `create_new` (O_EXCL) refuses to follow or
+/// truncate anything already at the staging name, including a dangling symlink.
+pub fn create_staging_file(dir: &Path, ext: &str) -> Result<(PathBuf, fs::File)> {
+    for _ in 0..1024 {
+        let cand = staging_path(dir, ext);
+        match fs::OpenOptions::new().write(true).create_new(true).open(&cand) {
+            Ok(f) => return Ok((cand, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Error::Unsupported("could not allocate a staging file name".into()))
+}
+
 /// Moves the finished file `src` to `target`, or `target 2.ext`... when that name exists, and
 /// never replaces an existing file — not even one another program creates at the same moment.
 ///
@@ -1246,6 +1461,19 @@ pub fn commit_new(src: &Path, target: &Path) -> Result<PathBuf> {
 pub fn move_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     if taken(dst) {
         return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    // Directories cannot be hard-linked, and the copy fallback below would mangle one into
+    // a regular file, so a real directory moves by rename. The destination was just checked
+    // free. Honest residual for directories only: std exposes no rename-no-replace, so on
+    // Unix a rival *empty* directory created at `dst` in between would be replaced by the
+    // rename (a rival file or non-empty directory makes it fail, mapped to AlreadyExists
+    // below). Files — the overwhelmingly common case — keep the atomic hard-link claim.
+    if fs::symlink_metadata(src)?.is_dir() {
+        return match fs::rename(src, dst) {
+            Ok(()) => Ok(()),
+            Err(_e) if taken(dst) => Err(std::io::ErrorKind::AlreadyExists.into()),
+            Err(e) => Err(e),
+        };
     }
     match fs::hard_link(src, dst) {
         Ok(()) => fs::remove_file(src),
@@ -1276,11 +1504,17 @@ pub fn move_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Writes `data` to a staging file beside `target` and commits it with [`commit_new`].
+/// Writes `data` to a staging file beside `target` and commits it with [`commit_new`]. The
+/// staging file is created exclusively (`create_new`), so a file or symlink planted at the
+/// predictable staging name is neither followed nor truncated — before, `fs::write` happily
+/// overwrote through such a symlink.
 pub fn write_new(target: &Path, data: &[u8]) -> Result<PathBuf> {
+    use std::io::Write as _;
     let dir = target.parent().unwrap_or(Path::new("."));
-    let staged = staging_path(dir, "part");
-    let committed = fs::write(&staged, data).map_err(Error::from).and_then(|_| commit_new(&staged, target));
+    let (staged, mut file) = create_staging_file(dir, "part")?;
+    let written = file.write_all(data).and_then(|()| file.flush());
+    drop(file);
+    let committed = written.map_err(Error::from).and_then(|_| commit_new(&staged, target));
     if committed.is_err() {
         let _ = fs::remove_file(&staged);
     }
@@ -1295,15 +1529,41 @@ const STALE_STAGING: std::time::Duration = std::time::Duration::from_secs(2 * 24
 pub fn sweep_stale_staging(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for e in entries.flatten() {
-        if !e.file_name().to_string_lossy().starts_with(STAGING_PREFIX) {
+        if !is_staging_name(&e.file_name().to_string_lossy()) {
             continue;
         }
-        let stale = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        // Inspect the entry itself, never through a link: a planted symlink at a staging
+        // name is left alone (removing our own leftover never needs to follow it), and a
+        // merely prefix-sharing name of the user's is not ours to delete.
+        let Ok(meta) = fs::symlink_metadata(e.path()) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let stale = meta.modified().ok().and_then(|t| t.elapsed().ok());
         if stale.is_some_and(|age| age > STALE_STAGING) {
             let p = e.path();
-            let _ = if e.file_type().is_ok_and(|t| t.is_dir()) { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
+            let _ = if meta.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
         }
     }
+}
+
+/// Whether `name` has the exact shape our staging names take: `.zeidex-<pid>-<counter>` with
+/// an optional `.<ext>`, or the batch-rename flavour `.zeidex-rename-<stamp>-<i>`. The sweep
+/// deletes by name, so it must recognise its own names precisely rather than anything that
+/// merely starts with the prefix.
+fn is_staging_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(STAGING_PREFIX) else { return false };
+    let rest = rest.strip_prefix("rename-").unwrap_or(rest);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Some((pid, tail)) = rest.split_once('-') else { return false };
+    if !digits(pid) {
+        return false;
+    }
+    let counter = tail.split('.').next().unwrap_or("");
+    digits(counter)
+        && tail[counter.len()..]
+            .strip_prefix('.')
+            .map_or(true, |ext| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 #[cfg(test)]
@@ -1547,6 +1807,141 @@ mod tests {
         assert!(!old.exists(), "a crash leftover is removed");
         assert!(fresh.exists(), "a running job's staging stays");
         assert!(d.join("keep.txt").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn sweep_leaves_foreign_prefix_names_and_planted_symlinks_alone() {
+        let d = scratch("sweep-names");
+        // Stale, but not one of our names: the user's own `.zeidex-` file stays.
+        let foreign = d.join(".zeidex-notes");
+        fs::write(&foreign, "mine").unwrap();
+        // Stale and exactly our shape, but a symlink: never followed or deleted.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let victim = d.join("victim.txt");
+            fs::write(&victim, "keep me").unwrap();
+            let link = d.join(".zeidex-4242-7.part");
+            symlink(&victim, &link).unwrap();
+            sweep_stale_staging(&d);
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the planted link is left in place");
+        }
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), "mine");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn duplicates_never_follow_symlinks_inside_the_selection() {
+        use std::os::unix::fs::symlink;
+        let d = scratch("dup-links");
+        let root = d.join("root");
+        let outside = d.join("outside");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("a.txt"), "same-content").unwrap();
+        fs::write(root.join("sub/c.txt"), "same-content").unwrap();
+        fs::write(outside.join("b.txt"), "same-content").unwrap();
+        // A cycle back to the selection root, a link out of the selection, a file link.
+        symlink("..", root.join("sub/uplink")).unwrap();
+        symlink("../outside", root.join("extlink")).unwrap();
+        symlink("a.txt", root.join("filelink.txt")).unwrap();
+
+        // Before the fix this reported 162 phantom copies through the cycle (and exit 0);
+        // with move_dupes it would also have moved the outside file.
+        let report = duplicates(std::slice::from_ref(&root), false).unwrap();
+        assert!(report.contains("a.txt"), "{report}");
+        assert!(report.contains("sub/c.txt"), "{report}");
+        assert!(!report.contains("outside"), "files outside the selection are never scanned: {report}");
+        assert!(!report.contains("uplink"), "the cycle is not traversed: {report}");
+        assert!(!report.contains("filelink"), "link targets are not hashed as copies: {report}");
+        assert!(report.contains("were not followed"), "{report}");
+
+        let report = duplicates(std::slice::from_ref(&root), true).unwrap();
+        assert!(outside.join("b.txt").exists(), "an outside file is never moved");
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "same-content");
+        assert!(report.contains("Duplicates"), "{report}");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_creation_refuses_planted_symlinks() {
+        use std::os::unix::fs::symlink;
+        let d = scratch("staging-plant");
+        let victim = d.join("victim.txt");
+        fs::write(&victim, "precious").unwrap();
+
+        // Plant symlinks at the next staging file names; write_new must not write through.
+        let probe = staging_path(&d, "part");
+        let base: usize = probe
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .trim_start_matches(STAGING_PREFIX)
+            .split(['-', '.'])
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        for k in 1..=300usize {
+            let planted = d.join(format!("{STAGING_PREFIX}{}-{}", std::process::id(), base + k));
+            // staging names carry the counter then the dot-ext; rebuild exactly:
+            let planted = planted.with_extension("part");
+            let _ = symlink(&victim, &planted);
+        }
+        let out = write_new(&d.join("result.txt"), b"payload").unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"payload");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious", "the symlink target was never written through");
+
+        // Same for the staging directory a job writes its scratch tree into.
+        let probe = staging_path(&d, "");
+        let base: usize = probe
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .trim_start_matches(STAGING_PREFIX)
+            .split('-')
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let victim_dir = d.join("victim-dir");
+        fs::create_dir(&victim_dir).unwrap();
+        for k in 1..=300usize {
+            let planted = d.join(format!("{STAGING_PREFIX}{}-{}", std::process::id(), base + k));
+            let _ = symlink(&victim_dir, &planted);
+        }
+        let tmp = create_staging_dir(&d).unwrap();
+        assert!(!fs::symlink_metadata(&tmp).unwrap().file_type().is_symlink(), "a real directory was created");
+        assert!(fs::read_dir(&victim_dir).unwrap().next().is_none(), "nothing was written through the planted link");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn committing_a_directory_never_replaces_the_occupant() {
+        let d = scratch("commit-dir");
+        let staged = d.join("staged-out");
+        fs::create_dir_all(staged.join("inner")).unwrap();
+        fs::write(staged.join("inner/data.txt"), "payload").unwrap();
+        // A rival empty directory holds the target name, a rival file the next one.
+        let target = d.join("result");
+        fs::create_dir(&target).unwrap();
+        fs::write(d.join("result 2"), "rival").unwrap();
+
+        let fin = commit_dir_no_replace(&staged, &target).unwrap();
+        assert_eq!(fin, d.join("result 3"));
+        assert_eq!(fs::read_to_string(fin.join("inner/data.txt")).unwrap(), "payload");
+        assert!(target.is_dir() && fs::read_dir(&target).unwrap().next().is_none(), "the rival empty folder survives");
+        assert_eq!(fs::read_to_string(d.join("result 2")).unwrap(), "rival");
+
+        // move_no_replace on a directory with the destination taken fails cleanly too.
+        let dir2 = d.join("another");
+        fs::create_dir(&dir2).unwrap();
+        assert_eq!(move_no_replace(&dir2, &target).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(dir2.is_dir(), "the source directory is untouched");
         fs::remove_dir_all(&d).unwrap();
     }
 

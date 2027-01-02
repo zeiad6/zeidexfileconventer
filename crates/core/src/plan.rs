@@ -124,6 +124,14 @@ pub enum Step {
         src: PathBuf,
         dst: PathBuf,
     },
+    /// Lists `archive` with 7-Zip and refuses it when its declared entry count,
+    /// expanded size, paths or link targets break the archive guard's budgets.
+    /// Runs immediately before the matching extraction step, once per archive
+    /// layer, so a decompression bomb is stopped before it reaches the disk.
+    ArchivePreflight {
+        archive: PathBuf,
+        password: Option<String>,
+    },
     /// Try candidates in order; keep the first output that fits `target`, else the smallest.
     SmallestUnder {
         target: u64,
@@ -2475,10 +2483,17 @@ fn extract(src: &Path, tmp: &Path, s: &mut Vec<Step>, password: Option<&str>) ->
     match inner {
         Some(tar) => {
             let layer = tmp.join("layer");
+            // Bound each layer before it expands: the outer listing bounds the .tar,
+            // the inner listing bounds the files that .tar actually contains.
+            s.push(Step::ArchivePreflight { archive: src.to_path_buf(), password: password.map(str::to_string) });
             s.push(run(Tool::SevenZip, args!["x", "-y", &pw, prefixed("-o", &layer), "--", src]));
-            s.push(run(Tool::SevenZip, args!["x", "-y", &pw, prefixed("-o", &dir), "--", layer.join(tar)]));
+            s.push(Step::ArchivePreflight { archive: layer.join(&tar), password: password.map(str::to_string) });
+            s.push(run(Tool::SevenZip, args!["x", "-y", &pw, prefixed("-o", &dir), "--", layer.join(&tar)]));
         }
-        None => s.push(run(Tool::SevenZip, args!["x", "-y", &pw, prefixed("-o", &dir), "--", src])),
+        None => {
+            s.push(Step::ArchivePreflight { archive: src.to_path_buf(), password: password.map(str::to_string) });
+            s.push(run(Tool::SevenZip, args!["x", "-y", &pw, prefixed("-o", &dir), "--", src]));
+        }
     }
     dir
 }
@@ -3101,5 +3116,7 @@ mod tests {
         let rar = plan_of("extract", &[("password", "pw")], &["/in/pack.rar"], Ctx::default()).unwrap();
         assert_eq!(rar.name, "pack");
         assert!(argv(&rar)[0].1.contains("-ppw"));
+        // Extraction is preflighted before 7-Zip expands anything.
+        assert!(matches!(rar.steps.first(), Some(Step::ArchivePreflight { .. })));
     }
 }
