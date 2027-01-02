@@ -170,7 +170,7 @@ export const exportRecipes = (recipes: { name: string; steps: string }[]) =>
   invoke<string>('export_recipes', { recipes });
 export const importRecipes = (json: string) =>
   invoke<{ name: string; steps: string }[]>('import_recipes', { json });
-export const downloadDraggedUrl = (url: string) => invoke<string | null>('download_dragged_url', { url });
+export const downloadDraggedUrl = (url: string) => invoke<string>('download_dragged_url', { url });
 export const editorState = () => invoke<EditorState>('editor_state');
 export const saveAnnotation = (args: { src: string; data: string; width: number; height: number }) =>
   invoke<void>('save_annotation', args);

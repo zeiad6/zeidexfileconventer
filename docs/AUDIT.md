@@ -558,3 +558,32 @@ Verification:
   computed body font starts with `"IBM Plex Sans Arabic"`, and the page has no document
   overflow (`scrollWidth`/`scrollHeight` equal the 774×634 viewport). The editor shell loads;
   the mock returns `editor_state: null`, so the editor canvas was not exercised in the harness.
+
+## 13. Round 7 (data-integrity hardening: rename, duplicates, staging, archive preflight, drag-download policy)
+
+Baseline: `739b48d`, clean tree. Sandbox had no Rust toolchain or engines;
+Rust 1.99.0 was bootstrapped from npm `@toolchain-bin` packages and real
+FFmpeg/ffprobe/p7zip binaries from npm into `/tmp` for verification only
+(no project change). Full evidence: `docs/audit/BASELINE-AUDIT.md`;
+capability accounting: `docs/audit/COMPLETENESS-MATRIX.md` (+ CSV twin);
+policies: `docs/SECURITY.md`, decisions in `docs/decisions/`.
+
+| # | Finding | Fix |
+|---|---|---|
+| A | Batch-rename rollback used bare `fs::rename`, discarded errors, predictable unchecked temp names; `plan()` missed dangling symlinks; directories failed the hard-link commit | All moves via `move_no_replace`; rollback failures reported with stranded temp paths; occupied temp names skipped; `symlink_metadata` occupancy; explicit directory rename. Tests: 3-cycle, dir swap, halfway failure, rollback occupant preservation, temp collision, dangling links. |
+| B | `duplicates()` followed symlinks: reproduced 162 phantom copies through a cycle and scanned/moved outside the selection | Real-dir/file-only walk; links inside a selection never followed or moved; top-level explicit links handled once, reported, never moved; skipped-link count in report. Same nested-link policy in drop expansion. |
+| C | `commit_output_dir` picked a name then blind-renamed — a rival empty directory was silently replaced | `commit_dir_no_replace`: `create_dir` claim per candidate, exchange for staged tree, next candidate on contention (also used by `actions::move_to`). Residual Unix claim→rename gap documented. |
+| D | Predictable staging names created non-exclusively (`create_dir_all`/`fs::write`/`fs::copy` followed plants); sweep deleted by prefix and followed links | `create_staging_dir`/`create_staging_file` (O_EXCL) everywhere; sweep requires exact staging-name shape and skips symlinks. Planted-symlink tests. |
+| E | Drag downloads: `curl -fsSL` to any http/https incl. private/loopback via redirects; stderr piped, never drained; credentials accepted | New `core::download_policy` + manual hop-by-hop fetch: public-IP-only with `--resolve` pinning, no credentials, redirect revalidation, https→http refusal, `--noproxy '*'`, drained stderr, caps kept. Unit-tested in core; Tauri compile blocked in sandbox (crates.io), CI to confirm. Frontend surfaces failures via `runError`. |
+| F | Archive budgets checked only after extraction (disk filled first) | `Step::ArchivePreflight`: parse `7z l -slt` before extraction, per layer — counts, declared sizes, path/link containment, unknown sizes refused. Post-tree walk retained. Real-7za tests: hostile refused, normal extracts with content asserts; smoke found/fixed empty-link-field false positives. |
+| G | Desktop update signatures informational only; Ed25519 verifier unwired (already documented) | No fabricated keys/payloads. Status quo verified: manifest carries no signature fields; CLI labels honestly. Authenticated updates recorded as external release-infrastructure dependency (matrix UPD-02 MISSING). |
+| H | Engine installer sound (50/50 manifest entries pinned; verify×2; staged swap+backup) but accepted degraded specs at runtime; `raw.gz` uncapped during decompression | `spec_is_fully_pinned` fail-closed gate; streaming capped `raw.gz` (budget enforced during extraction, drained stderr, empty-output refusal). |
+
+Verification (this sandbox): root fmt/clippy PASS; `cargo test --workspace`
+PASS (176 incl. real-engine paths with FFmpeg/p7zip on PATH);
+`packaging/smoke.sh` 55 pass / 2 fail / 27 skip (failures = sandbox FFmpeg
+4.1 lacking modern filter options); frontend `tsc`/`npm test` (74)/
+`npm run build` PASS, `npm audit` 0. BLOCKED here, not by code: Tauri and
+LocalDrop cargo checks (crates.io unreachable), Android (submodule/SDK).
+Content checks beyond exit codes: ffprobe VP9/Opus/WebM streams, Arabic
+subtitle round-trip byte-exact, extracted archive contents asserted.

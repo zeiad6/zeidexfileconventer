@@ -29,7 +29,7 @@ struct PlatformEntry {
     components: HashMap<String, ComponentEntry>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ComponentEntry {
     pub url: String,
     pub sha256: String,
@@ -84,6 +84,17 @@ fn component_key(slug: &str) -> &str {
     }
 }
 
+/// A spec may only reach the downloader when it is fully pinned: an HTTPS URL, a 64-hex
+/// SHA-256 and a positive expected size. A manifest entry that loses any of those (a bad
+/// edit to `engines.json`) must fail closed here instead of degrading into an unverified
+/// or unbounded download (`fetch_and_verify` treats size 0 as "unknown").
+fn spec_is_fully_pinned(entry: &ComponentEntry) -> bool {
+    entry.url.starts_with("https://")
+        && entry.size > 0
+        && entry.sha256.len() == 64
+        && entry.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Returns the pinned download spec for `slug` on the current platform, if a portable archive
 /// exists in `packaging/engines.json`.
 pub fn download_spec(slug: &str) -> Option<ComponentEntry> {
@@ -94,7 +105,7 @@ pub fn download_spec(slug: &str) -> Option<ComponentEntry> {
     let entry = plat.components.get(comp_name)?.clone();
     // Only extractable archives / single binaries are supported on-demand; DMG/MSI require full
     // system installers and stay on the `install_engine` terminal path.
-    if matches!(entry.kind.as_str(), "zip" | "tar.gz" | "tar.xz" | "raw" | "raw.gz") {
+    if spec_is_fully_pinned(&entry) && matches!(entry.kind.as_str(), "zip" | "tar.gz" | "tar.xz" | "raw" | "raw.gz") {
         Some(entry)
     } else {
         None
@@ -361,16 +372,104 @@ fn extract_archive(archive: &Path, kind: &str, target: &Path, comp_name: &str) -
             Ok(())
         }
         "raw.gz" => {
+            use std::io::{Read, Write};
             let dst = target.join(comp_name);
-            let file = fs::File::create(&dst).map_err(|e| e.to_string())?;
+            let mut file = fs::File::create(&dst).map_err(|e| e.to_string())?;
             let mut cmd = Command::new("gzip");
-            cmd.args(["-dc"]).arg(archive).stdin(Stdio::null()).stdout(Stdio::from(file)).stderr(Stdio::piped());
+            cmd.args(["-dc"]).arg(archive).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             hide_window(&mut cmd);
-            let out = cmd.output().map_err(|e| format!("gzip failed: {e}"))?;
-            if !out.status.success() {
-                let _ = fs::remove_file(&dst);
-                return Err(format!("gzip extraction failed: {}", String::from_utf8_lossy(&out.stderr)));
+            // Stream the decompression with the byte budget enforced *during* extraction
+            // (the post-extraction tree walk would only notice a gzip bomb after the disk
+            // filled), and drain stderr on a thread so a chatty gzip cannot deadlock
+            // against a full pipe.
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = fs::remove_file(&dst);
+                    return Err(format!("gzip failed: {e}"));
+                }
+            };
+            let mut stderr_pipe = child.stderr.take();
+            let err_thread = std::thread::spawn(move || {
+                let mut text = String::new();
+                if let Some(pipe) = stderr_pipe.as_mut() {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match pipe.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if text.len() < 64 * 1024 {
+                                    let take = (64 * 1024 - text.len()).min(n);
+                                    text.push_str(&String::from_utf8_lossy(&buf[..take]));
+                                }
+                            }
+                        }
+                    }
+                }
+                text
+            });
+            let mut out = match child.stdout.take() {
+                Some(s) => s,
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = err_thread.join();
+                    let _ = fs::remove_file(&dst);
+                    return Err("gzip extraction failed: no output stream".into());
+                }
+            };
+            let mut total = 0u64;
+            let mut failure: Option<String> = None;
+            {
+                let mut sink = std::io::BufWriter::new(&mut file);
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    match out.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total += n as u64;
+                            if total > MAX_EXTRACTED_BYTES {
+                                failure = Some(format!(
+                                    "gzip extraction exceeds the {MAX_EXTRACTED_BYTES} byte safety limit"
+                                ));
+                                break;
+                            }
+                            if let Err(e) = sink.write_all(&buf[..n]) {
+                                failure = Some(format!("gzip extraction failed: {e}"));
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            failure = Some(format!("gzip extraction failed: {e}"));
+                            break;
+                        }
+                    }
+                }
+                if failure.is_none() {
+                    if let Err(e) = sink.flush() {
+                        failure = Some(format!("gzip extraction failed: {e}"));
+                    }
+                }
             }
+            drop(out);
+            if let Some(message) = failure {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = err_thread.join();
+                let _ = fs::remove_file(&dst);
+                return Err(message);
+            }
+            let status = child.wait().map_err(|e| format!("gzip failed: {e}"))?;
+            let stderr = err_thread.join().unwrap_or_default();
+            if !status.success() {
+                let _ = fs::remove_file(&dst);
+                return Err(format!("gzip extraction failed: {}", stderr.trim()));
+            }
+            if total == 0 {
+                let _ = fs::remove_file(&dst);
+                return Err("gzip extraction produced no output".into());
+            }
+            drop(file);
             make_executable(&dst);
             Ok(())
         }
@@ -628,6 +727,25 @@ mod tests {
             assert_eq!(model.sha256.len(), 64, "model {name} has invalid sha256");
             assert!(model.url.starts_with("https://"), "model {name} must use https");
             assert!(model.size > 0, "model {name} has no expected size");
+        }
+    }
+
+    #[test]
+    fn only_fully_pinned_specs_reach_the_downloader() {
+        let good = ComponentEntry {
+            url: "https://example.com/engine.zip".into(),
+            sha256: "a".repeat(64),
+            size: 1234,
+            kind: "zip".into(),
+        };
+        assert!(spec_is_fully_pinned(&good));
+        for bad in [
+            ComponentEntry { url: "http://example.com/e.zip".into(), ..good.clone() },
+            ComponentEntry { sha256: "xyz".into(), ..good.clone() },
+            ComponentEntry { sha256: "g".repeat(64), ..good.clone() },
+            ComponentEntry { size: 0, ..good.clone() },
+        ] {
+            assert!(!spec_is_fully_pinned(&bad), "unpinned spec must fail closed: {bad:?}");
         }
     }
 

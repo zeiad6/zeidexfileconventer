@@ -442,11 +442,8 @@ export function Home() {
                   // A file dragged out of a browser only exists as a URL: download it, then treat
                   // the local path like any other dropped file.
                   downloadDraggedUrl(url)
-                    .then((local) => {
-                      if (local) return load([local]);
-                      return undefined;
-                    })
-                    .catch((err) => console.warn('browser drag download failed', err));
+                    .then((local) => load([local]))
+                    .catch((err) => setRunError(String(err)));
                 }
               }}
             >

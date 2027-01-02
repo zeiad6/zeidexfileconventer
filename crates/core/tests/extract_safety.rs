@@ -155,10 +155,37 @@ fn hostile_archive_entries_cannot_escape_the_output_folder() {
         .collect();
     assert!(escaped.is_empty(), "these files escaped the extraction folder: {escaped:?}\nfull tree: {files:?}");
 
-    // And the normal entry is still extracted, so the guard above is not passing because
-    // nothing ran at all.
+    // Two acceptable outcomes, both safe: 7-Zip extracts the normal entry and refuses the
+    // traversal entries (result Ok), or the listing preflight refuses the hostile archive
+    // as a whole before extraction starts (result Err).
     let extracted: Vec<&PathBuf> = files.iter().filter(|p| p.starts_with(inbox.join("hostile"))).collect();
-    assert!(!extracted.is_empty(), "nothing was extracted at all: {results:?}");
+    if results.iter().any(|r| r.is_ok()) {
+        assert!(!extracted.is_empty(), "nothing was extracted at all: {results:?}");
+    } else {
+        assert!(results.iter().any(|r| r.is_err()), "refusal must be reported: {results:?}");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn normal_archive_extracts_its_contents_with_the_real_engine() {
+    if !seven_zip_available() {
+        eprintln!("skipped: no 7-Zip binary on PATH");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("zeidex-extract-normal-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let inbox = root.join("in");
+    fs::create_dir_all(&inbox).unwrap();
+    let archive = inbox.join("normal.zip");
+    fs::write(&archive, zip(&[("a.txt", "hello"), ("dir/b.txt", "world")])).unwrap();
+
+    let results = runner::run(&Op::Extract { password: None }, std::slice::from_ref(&archive), |_| {});
+    let out = results[0].as_ref().expect("a normal archive extracts");
+    assert!(out.is_dir(), "extraction produces a folder: {out:?}");
+    assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "hello");
+    assert_eq!(fs::read_to_string(out.join("dir/b.txt")).unwrap(), "world");
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -1,0 +1,23 @@
+id,tier,capability,status,evidence,gap
+FMT-01,T1,"Format registry, categories, drop expansion",VERIFIED,"format.rs tests incl. symlink-safe expansion","Extension-led detection by design"
+OPS-01,T1,"Conversion routing format->ops->plan->runner",VERIFIED,"plan.rs suite; ops.rs TOOLS (64 tools)",
+AV-01,T1,"Audio/video convert trim compress cancel",PARTIAL,"real-ffmpeg smoke subset; JobControl tests","normalize/bleep fail on sandbox FFmpeg 4.1 only; re-verify with bundled FFmpeg"
+IMG-01,T1,"Image conversion + metadata strip",PARTIAL,"ffmpeg-still smoke routes pass","libvips/ExifTool routes skipped (engines absent)"
+PDF-01,T1,"PDF merge/split/pages/rotate",UNVERIFIED,"plan-level tests only","Ghostscript/qpdf absent in sandbox"
+SUB-01,T1,"Subtitle convert/shift SRT-VTT-txt",VERIFIED,"pure-Rust unit tests; CLI Arabic/BOM/CRLF round-trip",
+ARC-01,T1,"Archive create/extract incl. layered tar",VERIFIED,"real-7za integration tests assert contents; smoke archive routes",
+OFF-01,T2,"Office/ebook conversion",UNVERIFIED,"plan tests","pandoc/LibreOffice absent in sandbox"
+OCR-01,T2,"OCR image/PDF page windows",PARTIAL,"ocr.rs unit tests","Tesseract engine absent"
+REN-01,T1,"Batch rename with patterns",VERIFIED,"cycle/dir/halfway/rollback/dangling-link tests",
+DUP-01,T1,"Duplicate scan + optional move",VERIFIED,"symlink-cycle tests unit+CLI",
+STG-01,T1,"Staging atomic commits stale sweep",VERIFIED,"parallel-commit planted-symlink claim/sweep tests","Directory claim-rename gap documented (std limitation)"
+SEC-ARC,T1,"Archive guard + listing preflight",VERIFIED,"parser unit tests; real-7za hostile/normal integration",
+DL-01,T1,"Browser-drag URL download",PARTIAL,"download_policy unit tests; header parser tests","Tauri compile blocked in sandbox (crates.io); CI must confirm"
+ENG-01,T1,"On-demand engine installer",PARTIAL,"manifest audit 50/50 pinned; pinning gate; capped raw.gz","Tauri compile blocked here; live install unverified"
+UPD-01,T1,"Update manifest + SHA-256 verification",VERIFIED,"update_manifest tests; honest CLI labels",
+UPD-02,T1,"Authenticated Ed25519 desktop updates",MISSING,"ed25519.rs standalone verifier tested","External blocker: no release signing key/payload/signatures exist"
+UI-01,T2,"Frontend + Tauri IPC + job lifecycle",PARTIAL,"tsc clean; 74 Vitest pass; IPC name audit 47/47","Native window/drag behavior unverified in sandbox"
+LOC-01,T3,"LocalDrop encrypted LAN transfer",UNVERIFIED,"crates/localdrop workspace exists","crates.io unreachable in sandbox"
+AND-01,T3,"Android app (submodule)",UNVERIFIED,"submodule pinned","Submodule uninitialized; no SDK"
+PKG-01,T2,"Packaging and checksums",PARTIAL,"smoke.sh run 55/2/27","Bundle builds not run here"
+CLI-01,T2,"CLI zeidex-convert",VERIFIED,"workspace tests; manual runs",

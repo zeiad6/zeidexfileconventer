@@ -6,6 +6,7 @@ pub mod archive_guard;
 pub mod b64;
 pub mod dehaze;
 pub mod diagnostics;
+pub mod download_policy;
 pub mod ed25519;
 pub mod faces;
 pub mod format;

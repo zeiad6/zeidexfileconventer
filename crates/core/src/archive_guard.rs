@@ -4,7 +4,10 @@
 //! what an extractor can still preserve or fail to bound: links that escape the extraction
 //! root, Windows junctions/reparse points, special files (FIFOs, sockets, devices), entry
 //! count and uncompressed size. It walks the staged output *before* the runner renames it
-//! into the user-visible folder.
+//! into the user-visible folder. The same entry/byte budgets are also enforced *before*
+//! extraction by parsing `7z l -slt` ([`parse_7z_listing`]): the post-extraction walk can
+//! only reject a bomb after the disk is already full, so the runner preflights the listing
+//! first and never starts an extractor whose declared expansion breaks the budgets.
 //!
 //! Policy: ordinary *relative* symlinks that stay inside the root are normal archive content
 //! (software tarballs are full of them) and are preserved. An absolute link or a relative link
@@ -30,6 +33,9 @@ pub enum GuardError {
     TooLarge(u64),
     Link(PathBuf),
     SpecialFile(PathBuf),
+    /// The archive could not be bounded before extraction (its listing hides entry sizes),
+    /// so starting the extractor would be guessing at the disk cost.
+    Unverifiable(String),
     Io(String),
 }
 
@@ -50,6 +56,7 @@ impl fmt::Display for GuardError {
             GuardError::SpecialFile(p) => {
                 write!(f, "archive contains a non-regular file (device/socket/fifo): {}", p.display())
             }
+            GuardError::Unverifiable(e) => write!(f, "archive size could not be verified before extraction: {e}"),
             GuardError::Io(e) => write!(f, "could not inspect extracted tree: {e}"),
         }
     }
@@ -170,6 +177,147 @@ pub fn validate_limited(root: &Path, max_entries: usize, max_bytes: u64) -> Resu
         }
     }
 
+    Ok(TreeStats { entries, bytes })
+}
+
+/// True when a listed entry name stays inside the extraction root: relative, no drive or
+/// UNC prefix, and no `..` segment on either separator. 7-Zip's own checks are the first
+/// line; this keeps the preflight honest even if an extractor builds paths differently.
+fn entry_path_is_contained(path: &str) -> bool {
+    let path = path.trim();
+    if path.is_empty() || path.contains('\0') || path.starts_with(['/', '\\']) {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes.get(1) == Some(&b':') {
+        return false; // drive-relative (`C:x`) or drive-absolute (`C:\x`) name
+    }
+    !path.split(['/', '\\']).any(|part| part == "..")
+}
+
+/// True when a symlink target, resolved lexically from the link's parent directory inside
+/// the archive, never climbs above the archive root. Absolute targets are rejected for
+/// the same reason as in [`link_target_is_contained`].
+fn listed_link_stays_inside(entry: &str, target: &str) -> bool {
+    let target = target.trim();
+    if target.is_empty() || target.starts_with(['/', '\\']) || target.as_bytes().get(1) == Some(&b':') {
+        return false;
+    }
+    let mut depth = entry.split(['/', '\\']).filter(|part| !part.is_empty() && *part != ".").count().saturating_sub(1);
+    for part in target.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
+    }
+    true
+}
+
+/// True when a hard-link target (named from the archive root) stays inside that root.
+fn listed_hard_link_stays_inside(target: &str) -> bool {
+    let target = target.trim();
+    if target.is_empty() || target.starts_with(['/', '\\']) || target.as_bytes().get(1) == Some(&b':') {
+        return false;
+    }
+    let mut depth = 0usize;
+    for part in target.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
+    }
+    true
+}
+
+fn listing_field<'a>(block: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    block.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
+}
+
+/// Parses `7z l -slt` output and enforces the production budgets *before* any byte is
+/// extracted. Entry paths must stay inside the root, link targets must stay inside the
+/// root, every file must declare its expanded size, and the summed sizes must fit
+/// [`MAX_BYTES`]. Layered archives are preflighted once per layer by the planner, so a
+/// `.tar.gz` bomb is stopped at the layer that actually expands.
+pub fn parse_7z_listing(text: &str) -> Result<TreeStats, GuardError> {
+    parse_7z_listing_limited(text, MAX_ENTRIES, MAX_BYTES)
+}
+
+/// Same check with caller-chosen budgets, so tests can exercise the caps cheaply.
+pub fn parse_7z_listing_limited(text: &str, max_entries: usize, max_bytes: u64) -> Result<TreeStats, GuardError> {
+    // Split the technical listing into blank-line-separated field blocks. The first block
+    // describes the archive itself (Type/Physical Size/...); entry blocks follow.
+    let mut blocks: Vec<Vec<(String, String)>> = Vec::new();
+    let mut current: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if let Some(eq) = line.find(" = ") {
+            current.push((line[..eq].trim().to_string(), line[eq + 3..].to_string()));
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
+    let mut entries = 0usize;
+    let mut bytes = 0u64;
+    for (index, block) in blocks.iter().enumerate() {
+        if index == 0
+            && (listing_field(block, "Physical Size").is_some() || listing_field(block, "Headers Size").is_some())
+        {
+            continue; // the archive header block, not an entry
+        }
+        let Some(path) = listing_field(block, "Path") else { continue };
+        entries += 1;
+        if entries > max_entries {
+            return Err(GuardError::TooManyEntries(max_entries));
+        }
+        if !entry_path_is_contained(path) {
+            return Err(GuardError::Link(PathBuf::from(path)));
+        }
+        // Tar listings carry empty `Symbolic Link =`/`Hard Link =` fields on ordinary
+        // entries; only a non-empty target describes an actual link.
+        if let Some(target) = listing_field(block, "Symbolic Link").filter(|t| !t.trim().is_empty()) {
+            if !listed_link_stays_inside(path, target) {
+                return Err(GuardError::Link(PathBuf::from(path)));
+            }
+        }
+        if let Some(target) = listing_field(block, "Hard Link").filter(|t| !t.trim().is_empty()) {
+            if !listed_hard_link_stays_inside(target) {
+                return Err(GuardError::Link(PathBuf::from(path)));
+            }
+        }
+        let is_folder = listing_field(block, "Folder").is_some_and(|v| v.trim() == "+");
+        if !is_folder {
+            // Unknown expansion is exactly what the preflight exists to prevent: an
+            // archive whose listing hides a file's size is refused, not guessed at.
+            let size = listing_field(block, "Size")
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && *v != "-")
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or_else(|| GuardError::Unverifiable(format!("no expanded size listed for {path}")))?;
+            bytes = bytes.saturating_add(size);
+            if bytes > max_bytes {
+                return Err(GuardError::TooLarge(max_bytes));
+            }
+        }
+    }
     Ok(TreeStats { entries, bytes })
 }
 
@@ -330,5 +478,61 @@ mod tests {
         let err = validate_extracted_tree(&root).unwrap_err();
         assert!(matches!(err, GuardError::Link(_)), "{err:?}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    const LISTING_HEAD: &str = "Path = hostile.zip\nType = zip\nPhysical Size = 999\nHeaders Size = 40\n\n";
+
+    fn listing(entries: &str) -> String {
+        format!("{LISTING_HEAD}{entries}")
+    }
+
+    #[test]
+    fn listing_preflight_counts_entries_and_expanded_bytes() {
+        // Real `7z l -slt` tar output: empty Symbolic/Hard Link fields on every entry.
+        let text = listing(
+            "Path = folder\nFolder = +\nSize = 0\nPacked Size = 0\nSymbolic Link = \nHard Link = \n\n\
+             Path = folder/a.txt\nFolder = -\nSize = 5\nPacked Size = 5\n\n\
+             Path = b.bin\nFolder = -\nSize = 7\nPacked Size = 7\n",
+        );
+        let stats = parse_7z_listing(&text).unwrap();
+        assert_eq!(stats, TreeStats { entries: 3, bytes: 12 });
+    }
+
+    #[test]
+    fn listing_preflight_stops_bombs_before_extraction() {
+        let text = listing("Path = big.bin\nFolder = -\nSize = 100\nPacked Size = 1\n");
+        let err = parse_7z_listing_limited(&text, MAX_ENTRIES, 50).unwrap_err();
+        assert!(matches!(err, GuardError::TooLarge(50)), "{err:?}");
+
+        let many = listing(
+            "Path = a\nFolder = -\nSize = 1\n\nPath = b\nFolder = -\nSize = 1\n\nPath = c\nFolder = -\nSize = 1\n",
+        );
+        let err = parse_7z_listing_limited(&many, 2, MAX_BYTES).unwrap_err();
+        assert!(matches!(err, GuardError::TooManyEntries(2)), "{err:?}");
+    }
+
+    #[test]
+    fn listing_preflight_refuses_escapes_and_unverifiable_sizes() {
+        for entry in [
+            "Path = ../escape.txt\nFolder = -\nSize = 1\n",
+            "Path = /escape.txt\nFolder = -\nSize = 1\n",
+            "Path = C:\\escape.txt\nFolder = -\nSize = 1\n",
+            "Path = ok\nFolder = -\nSize = 0\nSymbolic Link = ../../etc/passwd\n",
+            "Path = ok\nFolder = -\nSize = 0\nSymbolic Link = /etc/passwd\n",
+            "Path = ok\nFolder = -\nSize = 0\nHard Link = ../outside\n",
+        ] {
+            let err = parse_7z_listing(&listing(entry)).unwrap_err();
+            assert!(matches!(err, GuardError::Link(_)), "{entry} -> {err:?}");
+        }
+        // An in-tree relative link (the software-tarball shape) stays allowed.
+        let ok = listing(
+            "Path = bin/cli\nFolder = -\nSize = 0\nSymbolic Link = ../lib/cli.js\n\n\
+             Path = lib/cli.js\nFolder = -\nSize = 4\n",
+        );
+        assert_eq!(parse_7z_listing(&ok).unwrap().bytes, 4);
+        // A file with no stated expanded size cannot be bounded, so it is refused.
+        let unknown = listing("Path = mystery.bin\nFolder = -\nPacked Size = 3\n");
+        let err = parse_7z_listing(&unknown).unwrap_err();
+        assert!(matches!(err, GuardError::Unverifiable(_)), "{err:?}");
     }
 }

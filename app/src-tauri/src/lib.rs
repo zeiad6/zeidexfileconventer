@@ -22,7 +22,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use zeidex_core::ops::{self, Op};
 use zeidex_core::recipe_io::{self, RecipeSpec};
 use zeidex_core::runner::{self, Event, JobControl};
-use zeidex_core::{actions, b64, format, health, integrate, tools};
+use zeidex_core::{actions, b64, download_policy, format, health, integrate, tools};
 
 #[derive(Serialize)]
 struct ParamOut {
@@ -1675,21 +1675,199 @@ fn drag_extension(url: &str) -> Option<String> {
     DROP_EXTS.contains(&ext.as_str()).then_some(ext)
 }
 
-fn download_dragged_url_blocking(url: String) -> Result<String, String> {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err("invalid URL".into());
+/// Reads the status code and `Location` of the *last* response block in a curl `-D`
+/// header file (interim 100-continue / proxy blocks precede the real response).
+fn response_status_and_location(headers: &str) -> (Option<u16>, Option<String>) {
+    let mut status: Option<u16> = None;
+    let mut location: Option<String> = None;
+    for line in headers.lines() {
+        if let Some(rest) = line.strip_prefix("HTTP/") {
+            status = rest.split_whitespace().nth(1).and_then(|s| s.parse().ok());
+            location = None;
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(':') {
+            if key.eq_ignore_ascii_case("location") {
+                location = Some(value.trim().to_string());
+            }
+        }
     }
+    (status, location)
+}
+
+/// Downloads `initial` into `file`, following at most five redirects *manually* so every
+/// hop passes the destination policy in `zeidex_core::download_policy` before a socket is
+/// opened: http/https only, no credentials, no private/loopback/link-local answers, no
+/// https→http downgrade, and the validated addresses pinned with `--resolve` so DNS
+/// cannot rebind between the check and the connect. curl's stderr is drained on its own
+/// thread while stdout streams to disk — piped-but-undrained stderr used to be able to
+/// deadlock the child against a full pipe.
+fn fetch_dragged_url(initial: &str, file: &mut std::fs::File, headers_path: &Path) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    let mut current = initial.to_string();
+    for hop in 0..=5u32 {
+        let parsed = download_policy::parse_download_url(&current)?;
+        let ips = download_policy::ensure_public_host(&parsed.host, parsed.port)?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
+        if remaining == 0 {
+            return Err("the download timed out".into());
+        }
+        // Discard any previous hop's body; only the final response is the file.
+        file.seek(SeekFrom::Start(0)).map_err(|e| format!("cannot save the download: {e}"))?;
+        file.set_len(0).map_err(|e| format!("cannot save the download: {e}"))?;
+        std::fs::write(headers_path, b"").map_err(|e| format!("cannot save the download: {e}"))?;
+
+        let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+        let mut args: Vec<String> = vec![
+            "-sS".into(),
+            "--connect-timeout".into(),
+            "20".into(),
+            "--max-time".into(),
+            remaining.max(1).to_string(),
+            "--proto".into(),
+            "=http,https".into(),
+            "--noproxy".into(),
+            "*".into(),
+            "-D".into(),
+            headers_path.to_string_lossy().into_owned(),
+        ];
+        if !parsed.is_ip_literal {
+            // Pin the validated addresses: the connection below goes to exactly the
+            // public IPs that were checked, never to a second DNS answer. One
+            // `--resolve` entry per address (curl also accepts a comma list, but
+            // separate entries keep IPv6 literals unambiguous).
+            let host = &parsed.host;
+            let port = parsed.port;
+            for ip in &ips {
+                args.push("--resolve".into());
+                args.push(format!("{host}:{port}:{ip}"));
+            }
+        }
+        args.push("--".into());
+        args.push(current.clone());
+
+        let mut cmd = std::process::Command::new(curl);
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return Err(format!("cannot start {curl}: {e}")),
+        };
+        let mut stderr_pipe = child.stderr.take();
+        let err_thread = std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(pipe) = stderr_pipe.as_mut() {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if text.len() < 64 * 1024 {
+                                let take = (64 * 1024 - text.len()).min(n);
+                                text.push_str(&String::from_utf8_lossy(&buf[..take]));
+                            }
+                        }
+                    }
+                }
+            }
+            text
+        });
+        let mut out = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = err_thread.join();
+                return Err("no download stream".into());
+            }
+        };
+        let mut failure: Option<String> = None;
+        {
+            let mut sink = std::io::BufWriter::new(&mut *file);
+            let mut buf = [0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                match out.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total += n as u64;
+                        if total > MAX_DROP_BYTES {
+                            failure = Some("the download is larger than 512 MB".into());
+                            break;
+                        }
+                        if let Err(e) = sink.write_all(&buf[..n]) {
+                            failure = Some(format!("cannot save the download: {e}"));
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        failure = Some(format!("download interrupted: {e}"));
+                        break;
+                    }
+                }
+            }
+            if failure.is_none() {
+                if let Err(e) = sink.flush() {
+                    failure = Some(format!("cannot save the download: {e}"));
+                }
+            }
+        }
+        drop(out);
+        if let Some(message) = failure {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = err_thread.join();
+            return Err(message);
+        }
+        let status = child.wait().map_err(|e| format!("download failed: {e}"))?;
+        let stderr = err_thread.join().unwrap_or_default();
+        if !status.success() {
+            let detail = stderr.trim().to_string();
+            return Err(if detail.is_empty() { format!("download failed ({status})") } else { detail });
+        }
+        let headers = std::fs::read_to_string(headers_path).unwrap_or_default();
+        let (code, location) = response_status_and_location(&headers);
+        match code {
+            Some(200..=299) => return Ok(()),
+            Some(301 | 302 | 303 | 307 | 308) => {
+                if hop == 5 {
+                    return Err("too many redirects".into());
+                }
+                let Some(location) = location else {
+                    return Err("the server sent a redirect without a destination".into());
+                };
+                current = download_policy::resolve_redirect(&current, &location)?;
+            }
+            Some(code) => return Err(format!("the server returned HTTP {code}")),
+            None => return Err("the server response was incomplete".into()),
+        }
+    }
+    Err("too many redirects".into())
+}
+
+fn download_dragged_url_blocking(url: String) -> Result<String, String> {
     if url.len() > 8 * 1024 {
         return Err("the link is too long".into());
     }
+    // Structural destination policy first (scheme, credentials, host shape, public IP
+    // literals); domain destinations are resolved and pinned inside fetch_dragged_url.
+    let initial = download_policy::parse_download_url(&url)?;
     let ext = drag_extension(&url).ok_or("the link does not name a supported file type")?;
     let tmp_dir = std::env::temp_dir().join("zeidex_browser_drag");
     std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("cannot create the download folder: {e}"))?;
 
     // `create_new` never follows a file or symlink someone else put at this name.
-    let (target, file) = loop {
-        let stamp =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let (target, mut file) = loop {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let candidate = tmp_dir.join(format!("dragged_{stamp}.{ext}"));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
             Ok(f) => break (candidate, f),
@@ -1697,92 +1875,30 @@ fn download_dragged_url_blocking(url: String) -> Result<String, String> {
             Err(e) => return Err(format!("cannot create the download: {e}")),
         }
     };
-
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut cmd = std::process::Command::new(curl);
-    cmd.args([
-        "-fsSL",
-        "--max-time",
-        "600",
-        "--max-redirs",
-        "5",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "--",
-        &url,
-    ])
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_file(&target);
-            return Err(format!("cannot start {curl}: {e}"));
+    // Header capture file for curl -D, likewise exclusively created beside the target.
+    let headers_path = loop {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let candidate = tmp_dir.join(format!(".dragged_{stamp}.headers"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(_) => break candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                let _ = std::fs::remove_file(&target);
+                return Err(format!("cannot create the download: {e}"));
+            }
         }
     };
 
-    let mut out = child.stdout.take().ok_or("no download stream")?;
-    let mut failure: Option<String> = None;
-    {
-        use std::io::{Read, Write};
-        let mut sink = std::io::BufWriter::new(file);
-        let mut buf = [0u8; 64 * 1024];
-        let mut total = 0u64;
-        loop {
-            match out.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total += n as u64;
-                    if total > MAX_DROP_BYTES {
-                        failure = Some("the download is larger than 512 MB".into());
-                        break;
-                    }
-                    if let Err(e) = sink.write_all(&buf[..n]) {
-                        failure = Some(format!("cannot save the download: {e}"));
-                        break;
-                    }
-                }
-                Err(e) => {
-                    failure = Some(format!("download interrupted: {e}"));
-                    break;
-                }
-            }
-        }
-        if failure.is_none() {
-            if let Err(e) = sink.flush() {
-                failure = Some(format!("cannot save the download: {e}"));
-            }
+    let result = fetch_dragged_url(&initial.url, &mut file, &headers_path);
+    drop(file);
+    let _ = std::fs::remove_file(&headers_path);
+    match result {
+        Ok(()) => Ok(target.to_string_lossy().into_owned()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&target);
+            Err(e)
         }
     }
-    drop(out);
-    if let Some(message) = failure {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = std::fs::remove_file(&target);
-        return Err(message);
-    }
-    let status = child.wait().map_err(|e| format!("download failed: {e}"))?;
-    let stderr = child.stderr.take().map(|mut s| {
-        use std::io::Read;
-        let mut text = String::new();
-        let _ = s.read_to_string(&mut text);
-        text
-    });
-    if !status.success() {
-        let _ = std::fs::remove_file(&target);
-        let detail = stderr.unwrap_or_default().trim().to_string();
-        return Err(if detail.is_empty() { format!("download failed ({status})") } else { detail });
-    }
-    Ok(target.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -2154,6 +2270,21 @@ mod capability_tests {
         assert!(download_dragged_url_blocking("file:///etc/passwd".into()).is_err());
         assert!(download_dragged_url_blocking("https://e.com/a.exe".into()).is_err());
         assert!(download_dragged_url_blocking("https://e.com/no-extension".into()).is_err());
+        // Destination policy: local-network targets are refused before curl ever starts.
+        assert!(download_dragged_url_blocking("http://127.0.0.1/a.zip".into()).is_err());
+        assert!(download_dragged_url_blocking("http://192.168.1.1/a.zip".into()).is_err());
+        assert!(download_dragged_url_blocking("http://[::1]/a.zip".into()).is_err());
+        assert!(download_dragged_url_blocking("https://user:pass@e.com/a.zip".into()).is_err());
+        assert!(download_dragged_url_blocking("https://localhost/a.zip".into()).is_err());
+    }
+
+    #[test]
+    fn drag_response_headers_report_the_final_response() {
+        // An interim block before the real response must not leak its Location/status.
+        let headers = "HTTP/1.1 100 Continue\r\n\r\nHTTP/2 302\r\nlocation: https://cdn.example.com/b.zip\r\ncontent-length: 0\r\n\r\n";
+        assert_eq!(response_status_and_location(headers), (Some(302), Some("https://cdn.example.com/b.zip".into())));
+        assert_eq!(response_status_and_location("HTTP/1.1 404 Not Found\r\n\r\n"), (Some(404), None));
+        assert_eq!(response_status_and_location(""), (None, None));
     }
 
     #[test]
